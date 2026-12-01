@@ -1,0 +1,2911 @@
+/**
+ * ============================================================================
+ * APLIKASI UJIAN ONLINE SISWA PROFESIONAL (CBT PRO 2026) - BACKEND ENGINE
+ * ============================================================================
+ * ARSITEKTUR MODULAR, THREAD-SAFE (LOCKSERVICE), & HIGH-PERFORMANCE CACHE
+ * OPTIMIZED FOR 3000+ CONCURRENT STUDENTS (SQL-LIKE IN-MEMORY INDEXING)
+ *
+ * MODUL:
+ * 1. KONFIGURASI GLOBAL, HELPER & KEAMANAN DASAR
+ * 2. MEMORY CACHE ENGINE, CACHE VERSIONING & REAL-TIME SYNC FINGERPRINT
+ * 3. AUTO-PROVISIONING DRIVE, SPREADSHEET & ASET GAMBAR (ANTI-DUPLIKASI)
+ * 4. INISIALISASI DATABASE & AUTENTIKASI
+ * 5. MANAJEMEN TINGKAT (TERSINKRONISASI LINTAS SHEET)
+ * 6. WORKSPACE ADMIN, DASHBOARD ANALYTICS & CRUD MASTER (+ IMPORT SISWA)
+ * 7. ENGINE PENJADWALAN UJIAN OTOMATIS & TRIGGER SINKRONISASI REAL-TIME
+ * 8. STUDENT WORKSPACE, EXAM ENGINE, SCORING, DAFTAR SUSULAN & SECURITY
+ * ============================================================================
+ */
+
+
+/* ============================================================================
+ * MODUL 1: KONFIGURASI GLOBAL, HELPER & KEAMANAN DASAR
+ * ============================================================================ */
+
+const LEGACY_SPREADSHEET_ID = '1kVZtfwhay-VY4dHFiV-x59IWF53gtBnldaQYlLVT2Sw';
+const SPREADSHEET_ID = LEGACY_SPREADSHEET_ID;
+
+const APP_FOLDER_NAME = 'CBT_Pro_2026_App';
+const ASSET_FOLDER_NAME = 'Aset_Gambar_CBT';
+const AUTO_SPREADSHEET_NAME = 'Database_CBT_Pro_2026';
+
+const PROP_KEYS = {
+  APP_FOLDER_ID: 'CBT_APP_FOLDER_ID',
+  ASSET_FOLDER_ID: 'CBT_ASSET_FOLDER_ID',
+  SPREADSHEET_ID: 'CBT_SPREADSHEET_ID',
+  SYNC_VERSION: 'CBT_DATA_SYNC_VERSION'
+};
+
+const CACHE_TTL_SECONDS = 21600;
+
+/**
+ * Entry point Web App Google Apps Script
+ */
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('index')
+    .setTitle('CBT Pro 2026 - Aplikasi Ujian Profesional')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+
+/**
+ * Membersihkan nilai input agar aman dan bertipe string ter-trim
+ */
+function safeString(val) {
+  return (val !== undefined && val !== null) ? String(val).trim() : "";
+}
+
+/**
+ * Sanitasi dasar input teks
+ */
+function sanitizeSheetText(val) {
+  const str = safeString(val);
+  if (!str) return "";
+  if (str.startsWith('{') || str.startsWith('[') || str.startsWith('http') || str.startsWith('data:image')) {
+    return str;
+  }
+  return str;
+}
+
+/**
+ * Sanitasi sel jawaban siswa terhadap formula injection (=, +, -, @ di awal)
+ * tanpa mengubah nilai kosong "-" maupun payload JSON/URL.
+ */
+function sanitizeAnswerCell(val) {
+  const str = sanitizeSheetText(val);
+  if (!str || str === "-") return str || "-";
+  if (str.startsWith('{') || str.startsWith('[') || str.startsWith('http') || str.startsWith('data:image')) {
+    return str;
+  }
+  const firstChar = str.charAt(0);
+  if (firstChar === '=' || firstChar === '+' || firstChar === '@' || (firstChar === '-' && str.length > 1)) {
+    return "'" + str;
+  }
+  return str;
+}
+
+/**
+ * Normalisasi nama tipe soal agar kompatibel dengan 5 tipe standar & alias template
+ */
+function normalizeTipeSoal(tipeRaw) {
+  const t = safeString(tipeRaw).toLowerCase();
+  if (t === 'pg' || t === 'pilihan ganda') return 'Pilihan Ganda';
+  if (t === 'pg kompleks' || t === 'pgk' || t === 'pilihan ganda kompleks') return 'PG Kompleks';
+  if (t === 'pg kategori' || t === 'kategori' || t === 'pg kompleks benar/salah' || t === 'benar/salah') {
+    return 'PG Kompleks Benar/Salah';
+  }
+  if (t === 'opsi menjodohkan' || t === 'menjodohkan') return 'Menjodohkan';
+  if (t === 'essay' || t === 'uraian' || t === 'isian') return 'Essay';
+  return safeString(tipeRaw) || 'Pilihan Ganda';
+}
+
+/**
+ * Memformat objek Date/String menjadi format input datetime-local (YYYY-MM-DDTHH:mm)
+ */
+function formatDateTimeLocal(val) {
+  if (!val) return "";
+  if (typeof val === 'string' && val.includes('T')) return val.slice(0, 16);
+  try {
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return "";
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const hours = String(d.getHours()).padStart(2, '0');
+    const minutes = String(d.getMinutes()).padStart(2, '0');
+    return `${year}-${month}-${day}T${hours}:${minutes}`;
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
+ * Parsing string datetime-local / Date menjadi objek Date yang valid
+ */
+function parseDateTimeValue(val) {
+  if (!val) return null;
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? null : val;
+  }
+  const str = safeString(val);
+  if (!str) return null;
+  try {
+    const d = new Date(str);
+    return isNaN(d.getTime()) ? null : d;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Validasi apakah baris pada Sheet Hasil benar-benar memiliki hasil ujian yang valid
+ */
+function isValidHasilRow(row, totalCols) {
+  if (!row) return false;
+  const nis = safeString(row[0]);
+  const idMapel = safeString(row[4]);
+  const skor = safeString(row[5]);
+  if (!nis || !idMapel || skor === "") return false;
+
+  const colCount = totalCols || row.length;
+  if (colCount > 7) {
+    let hasAnyAnswerCell = false;
+    for (let c = 7; c < colCount; c++) {
+      if (safeString(row[c]) !== "") {
+        hasAnyAnswerCell = true;
+        break;
+      }
+    }
+    if (!hasAnyAnswerCell) return false;
+  }
+  return true;
+}
+
+
+/* ============================================================================
+ * MODUL 2: MEMORY CACHE ENGINE, CACHE VERSIONING & REAL-TIME SYNC FINGERPRINT
+ * ============================================================================ */
+
+function getMemoryCache(key) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const cached = cache.get(key);
+    return cached ? JSON.parse(cached) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setMemoryCache(key, data, ttl) {
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put(key, JSON.stringify(data), ttl || CACHE_TTL_SECONDS);
+  } catch (e) {}
+}
+
+function getSoalCacheVersion() {
+  try {
+    const cache = CacheService.getScriptCache();
+    let ver = cache.get("soal_cache_ver");
+    if (!ver) {
+      ver = String(Date.now());
+      cache.put("soal_cache_ver", ver, CACHE_TTL_SECONDS);
+    }
+    return ver;
+  } catch (e) {
+    return "1";
+  }
+}
+
+function bumpSoalCacheVersion() {
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put("soal_cache_ver", String(Date.now()), CACHE_TTL_SECONDS);
+  } catch (e) {}
+}
+
+function getHasilCacheVersion() {
+  try {
+    const cache = CacheService.getScriptCache();
+    let ver = cache.get("hasil_cache_ver");
+    if (!ver) {
+      ver = String(Date.now());
+      cache.put("hasil_cache_ver", ver, CACHE_TTL_SECONDS);
+    }
+    return ver;
+  } catch (e) {
+    return "1";
+  }
+}
+
+function bumpHasilCacheVersion() {
+  try {
+    const cache = CacheService.getScriptCache();
+    cache.put("hasil_cache_ver", String(Date.now()), CACHE_TTL_SECONDS);
+  } catch (e) {}
+}
+
+function getDataSyncVersion() {
+  try {
+    const cache = CacheService.getScriptCache();
+    let ver = cache.get("cbt_sync_version") || getScriptProp(PROP_KEYS.SYNC_VERSION);
+    if (!ver) {
+      ver = String(Date.now());
+      cache.put("cbt_sync_version", ver, CACHE_TTL_SECONDS);
+      setScriptProp(PROP_KEYS.SYNC_VERSION, ver);
+    }
+    return ver;
+  } catch (e) {
+    return "1";
+  }
+}
+
+function bumpDataSyncVersion() {
+  const newVer = String(Date.now());
+  try {
+    CacheService.getScriptCache().put("cbt_sync_version", newVer, CACHE_TTL_SECONDS);
+  } catch (e) {}
+  setScriptProp(PROP_KEYS.SYNC_VERSION, newVer);
+  return newVer;
+}
+
+/**
+ * Menghasilkan fingerprint struktural cepat (jumlah baris & kolom tiap sheet)
+ * untuk mendeteksi penghapusan/penambahan baris langsung di Google Sheets.
+ */
+function getSheetFingerprint(ssOpt) {
+  try {
+    const ss = ssOpt || getSpreadsheetInstance();
+    const names = ["Tingkat", "Siswa", "Mapel", "Soal", "Hasil", "Config"];
+    return names.map(name => {
+      const sh = ss.getSheetByName(name);
+      return sh ? `${name}:${sh.getLastRow()}x${sh.getLastColumn()}` : `${name}:0x0`;
+    }).join("|");
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
+ * Memastikan cache selalu selaras dengan struktur sheet terkini.
+ */
+function ensureCacheSyncedWithSheet(ssOpt) {
+  try {
+    const ss = ssOpt || getSpreadsheetInstance();
+    const currentFp = getSheetFingerprint(ss);
+    if (!currentFp) return;
+    const cache = CacheService.getScriptCache();
+    const cachedFp = cache.get("cbt_sheet_fingerprint");
+    if (cachedFp && cachedFp !== currentFp) {
+      clearMemoryCache();
+    }
+    cache.put("cbt_sheet_fingerprint", currentFp, CACHE_TTL_SECONDS);
+  } catch (e) {}
+}
+
+function clearMemoryCache(key) {
+  try {
+    const cache = CacheService.getScriptCache();
+    if (key) {
+      cache.remove(key);
+      if (key === "hasil_lengkap" || key === "hasil_summary_map") {
+        bumpHasilCacheVersion();
+      }
+      bumpDataSyncVersion();
+    } else {
+      cache.removeAll([
+        "app_config",
+        "admin_workspace",
+        "siswa_login_map",
+        "siswa_login_meta",
+        "mapel_list_all",
+        "mapel_list_meta",
+        "hasil_lengkap",
+        "hasil_summary_map",
+        "dashboard_analytics",
+        "tingkat_list",
+        "tingkat_list_meta",
+        "cbt_sheet_fingerprint"
+      ]);
+      bumpSoalCacheVersion();
+      bumpHasilCacheVersion();
+      bumpDataSyncVersion();
+    }
+  } catch (e) {}
+}
+
+
+/* ============================================================================
+ * MODUL 3: AUTO-PROVISIONING DRIVE, SPREADSHEET & ASET GAMBAR (ANTI-DUPLIKASI)
+ * ============================================================================ */
+
+function getScriptProp(key) {
+  try {
+    return safeString(PropertiesService.getScriptProperties().getProperty(key));
+  } catch (e) {
+    return "";
+  }
+}
+
+function setScriptProp(key, value) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(key, safeString(value));
+  } catch (e) {}
+}
+
+function getOrCreateAppFolder() {
+  try {
+    const savedId = getScriptProp(PROP_KEYS.APP_FOLDER_ID);
+    if (savedId) {
+      try {
+        const existing = DriveApp.getFolderById(savedId);
+        if (existing && !existing.isTrashed()) {
+          return existing;
+        }
+      } catch (err) {}
+    }
+
+    const folders = DriveApp.getFoldersByName(APP_FOLDER_NAME);
+    while (folders.hasNext()) {
+      const candidate = folders.next();
+      if (!candidate.isTrashed()) {
+        setScriptProp(PROP_KEYS.APP_FOLDER_ID, candidate.getId());
+        return candidate;
+      }
+    }
+
+    const newFolder = DriveApp.createFolder(APP_FOLDER_NAME);
+    setScriptProp(PROP_KEYS.APP_FOLDER_ID, newFolder.getId());
+    return newFolder;
+  } catch (e) {
+    throw new Error("Gagal membuat/mengakses Folder Aplikasi Drive: " + e.toString());
+  }
+}
+
+function getOrCreateAssetsFolder(appFolder) {
+  try {
+    const parentFolder = appFolder || getOrCreateAppFolder();
+    const savedAssetId = getScriptProp(PROP_KEYS.ASSET_FOLDER_ID);
+
+    if (savedAssetId) {
+      try {
+        const existing = DriveApp.getFolderById(savedAssetId);
+        if (existing && !existing.isTrashed()) {
+          return existing;
+        }
+      } catch (err) {}
+    }
+
+    const subFolders = parentFolder.getFoldersByName(ASSET_FOLDER_NAME);
+    while (subFolders.hasNext()) {
+      const candidate = subFolders.next();
+      if (!candidate.isTrashed()) {
+        setScriptProp(PROP_KEYS.ASSET_FOLDER_ID, candidate.getId());
+        return candidate;
+      }
+    }
+
+    const assetFolder = parentFolder.createFolder(ASSET_FOLDER_NAME);
+    setScriptProp(PROP_KEYS.ASSET_FOLDER_ID, assetFolder.getId());
+    return assetFolder;
+  } catch (e) {
+    throw new Error("Gagal membuat/mengakses Folder Aset Gambar: " + e.toString());
+  }
+}
+
+function getOrCreateDatabaseSpreadsheet(appFolder) {
+  try {
+    const parentFolder = appFolder || getOrCreateAppFolder();
+
+    let savedSsId = getScriptProp(PROP_KEYS.SPREADSHEET_ID);
+    if (savedSsId) {
+      try {
+        const ss = SpreadsheetApp.openById(savedSsId);
+        if (ss) return ss;
+      } catch (err) {}
+    }
+
+    const files = parentFolder.getFilesByName(AUTO_SPREADSHEET_NAME);
+    while (files.hasNext()) {
+      const file = files.next();
+      if (!file.isTrashed() && file.getMimeType() === MimeType.GOOGLE_SHEETS) {
+        const ss = SpreadsheetApp.openById(file.getId());
+        setScriptProp(PROP_KEYS.SPREADSHEET_ID, ss.getId());
+        return ss;
+      }
+    }
+
+    if (safeString(LEGACY_SPREADSHEET_ID) !== "") {
+      try {
+        const legacySs = SpreadsheetApp.openById(LEGACY_SPREADSHEET_ID);
+        if (legacySs) {
+          setScriptProp(PROP_KEYS.SPREADSHEET_ID, legacySs.getId());
+          return legacySs;
+        }
+      } catch (legacyErr) {}
+    }
+
+    const newSs = SpreadsheetApp.create(AUTO_SPREADSHEET_NAME);
+    const ssFile = DriveApp.getFileById(newSs.getId());
+    ssFile.moveTo(parentFolder);
+    setScriptProp(PROP_KEYS.SPREADSHEET_ID, newSs.getId());
+    return newSs;
+  } catch (e) {
+    throw new Error("Gagal membuat/mengakses Database Spreadsheet: " + e.toString());
+  }
+}
+
+function getDatabaseSchemaConfig() {
+  return {
+    "Tingkat": ["ID_Tingkat", "Nama_Tingkat", "Urutan", "Status"],
+    "Siswa": ["NIS", "Nama", "Kelas", "Tingkat", "Konsentrasi_Keahlian", "Status_Blokir", "Pelanggaran"],
+    "Mapel": ["ID_Mapel", "Nama_Mapel", "Tingkat", "Jadwal", "Durasi", "Acak_Soal", "Status_Aktif", "Jadwal_Selesai", "Auto_Jadwal"],
+    "Soal": ["ID_Mapel", "Tingkat", "Tipe", "Pertanyaan", "Opsi", "Kunci", "Bobot", "Gambar", "No_Urut"],
+    "Hasil": ["NIS", "Nama", "Kelas", "Tingkat", "ID_Mapel", "Skor", "Waktu_Selesai"],
+    "Sesi_Ujian": ["NIS", "ID_Mapel", "Status", "Waktu_Mulai"],
+    "Aset_Gambar": ["ID_File", "Nama_File", "Tipe_Ref", "Ref_ID", "URL_Direct", "Tanggal_Upload"],
+    "Config": [
+      "Nama_Sekolah", "Judul_Kegiatan", "Logo_ID", "Anti_Cheat", "Fullscreen",
+      "Tampil_Nilai", "Auto_Submit_Exit", "App_Folder_ID", "Assets_Folder_ID", "Spreadsheet_ID"
+    ]
+  };
+}
+
+function ensureDatabaseHeadersAndDefaults(ss, appFolderId, assetFolderId) {
+  const sheetsConfig = getDatabaseSchemaConfig();
+
+  for (let sheetName in sheetsConfig) {
+    let sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      sheet = ss.insertSheet(sheetName);
+    }
+    const headers = sheetsConfig[sheetName];
+
+    if (sheet.getLastRow() === 0) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setFontWeight("bold")
+        .setBackground("#0056b3")
+        .setFontColor("#ffffff")
+        .setHorizontalAlignment("center")
+        .setFontFamily("Arial");
+      sheet.setFrozenRows(1);
+    } else {
+      const existingLastCol = sheet.getLastColumn();
+      const existingHeaders = existingLastCol > 0
+        ? sheet.getRange(1, 1, 1, existingLastCol).getValues()[0].map(h => safeString(h))
+        : [];
+      const missingHeaders = headers.filter(h => !existingHeaders.includes(h));
+      if (missingHeaders.length > 0) {
+        const startCol = existingLastCol + 1;
+        sheet.getRange(1, startCol, 1, missingHeaders.length).setValues([missingHeaders]);
+        sheet.getRange(1, startCol, 1, missingHeaders.length)
+          .setFontWeight("bold")
+          .setBackground("#0056b3")
+          .setFontColor("#ffffff")
+          .setHorizontalAlignment("center")
+          .setFontFamily("Arial");
+      }
+    }
+  }
+
+  const defaultSheet = ss.getSheetByName("Sheet1");
+  if (defaultSheet && ss.getSheets().length > 1 && defaultSheet.getLastRow() === 0) {
+    try { ss.deleteSheet(defaultSheet); } catch (e) {}
+  }
+
+  const tingkatSheet = ss.getSheetByName("Tingkat");
+  if (tingkatSheet.getLastRow() <= 1) {
+    tingkatSheet.getRange(2, 1, 3, 4).setValues([
+      ["10", "Tingkat 10", 1, "Aktif"],
+      ["11", "Tingkat 11", 2, "Aktif"],
+      ["12", "Tingkat 12", 3, "Aktif"]
+    ]);
+  }
+
+  const configSheet = ss.getSheetByName("Config");
+  if (configSheet.getLastRow() <= 1) {
+    configSheet.appendRow([
+      "SMK BINA PROFESIONAL 2026",
+      "UJIAN KOMPETENSI SISWA PRO 2026",
+      "",
+      "On",
+      "On",
+      "Off",
+      "On",
+      appFolderId || "",
+      assetFolderId || "",
+      ss.getId()
+    ]);
+  } else {
+    configSheet.getRange(2, 8, 1, 3).setValues([[
+      appFolderId || getScriptProp(PROP_KEYS.APP_FOLDER_ID),
+      assetFolderId || getScriptProp(PROP_KEYS.ASSET_FOLDER_ID),
+      ss.getId()
+    ]]);
+  }
+}
+
+function getSpreadsheetInstance() {
+  const savedSsId = getScriptProp(PROP_KEYS.SPREADSHEET_ID);
+  if (savedSsId) {
+    try {
+      return SpreadsheetApp.openById(savedSsId);
+    } catch (e) {}
+  }
+
+  if (safeString(LEGACY_SPREADSHEET_ID) !== "") {
+    try {
+      const ss = SpreadsheetApp.openById(LEGACY_SPREADSHEET_ID);
+      setScriptProp(PROP_KEYS.SPREADSHEET_ID, ss.getId());
+      return ss;
+    } catch (e) {}
+  }
+
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const appFolder = getOrCreateAppFolder();
+    const assetFolder = getOrCreateAssetsFolder(appFolder);
+    const ss = getOrCreateDatabaseSpreadsheet(appFolder);
+    ensureDatabaseHeadersAndDefaults(ss, appFolder.getId(), assetFolder.getId());
+    return ss;
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function saveImageAssetToDrive(imageInput, fileNamePrefix, refType, refId) {
+  const raw = safeString(imageInput);
+  if (!raw) return { url: "", fileId: "" };
+
+  if (raw.startsWith("http://") || raw.startsWith("https://")) {
+    const idMatch = raw.match(/[-\w]{25,}/);
+    const existingId = idMatch ? idMatch[0] : "";
+    if (existingId && refId) {
+      syncAssetRecord(existingId, fileNamePrefix + "_" + refId, refType, refId, raw);
+    }
+    return { url: raw, fileId: existingId };
+  }
+
+  if (raw.startsWith("data:image/")) {
+    try {
+      const parts = raw.split(",");
+      if (parts.length !== 2) return { url: raw, fileId: "" };
+
+      const mimeMatch = parts[0].match(/data:(image\/[a-zA-Z0-9.+-]+);base64/);
+      const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
+      const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"];
+      if (!allowedMimes.includes(mimeType.toLowerCase())) {
+        throw new Error("Format gambar tidak didukung: " + mimeType);
+      }
+
+      const ext = mimeType.split("/")[1].replace("jpeg", "jpg");
+      const bytes = Utilities.base64Decode(parts[1]);
+
+      if (bytes.length > 3 * 1024 * 1024) {
+        throw new Error("Ukuran gambar melebihi batas maksimal 3MB.");
+      }
+
+      const assetFolder = getOrCreateAssetsFolder();
+      const safeRef = safeString(refId).replace(/[^a-zA-Z0-9_-]/g, "_") || "ASSET";
+      const fileName = `${fileNamePrefix}_${safeRef}_${Date.now()}.${ext}`;
+      const blob = Utilities.newBlob(bytes, mimeType, fileName);
+      const file = assetFolder.createFile(blob);
+
+      try {
+        file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      } catch (permErr) {
+        try {
+          file.setSharing(DriveApp.Access.DOMAIN_WITH_LINK, DriveApp.Permission.VIEW);
+        } catch (permErr2) {}
+      }
+
+      const fileId = file.getId();
+      const directUrl = `https://lh3.googleusercontent.com/d/${fileId}`;
+
+      syncAssetRecord(fileId, fileName, refType, refId, directUrl);
+      return { url: directUrl, fileId: fileId };
+    } catch (e) {
+      if (raw.length < 45000) return { url: raw, fileId: "" };
+      throw new Error("Gagal mengunggah aset gambar ke Drive: " + e.toString());
+    }
+  }
+
+  return { url: raw, fileId: "" };
+}
+
+function syncAssetRecord(fileId, fileName, refType, refId, directUrl) {
+  try {
+    if (!fileId) return;
+    const ss = getSpreadsheetInstance();
+    let sheet = ss.getSheetByName("Aset_Gambar");
+    if (!sheet) return;
+
+    const data = sheet.getDataRange().getValues();
+    const nowStr = formatDateTimeLocal(new Date());
+    const rowData = [safeString(fileId), safeString(fileName), safeString(refType), safeString(refId), safeString(directUrl), nowStr];
+
+    for (let i = 1; i < data.length; i++) {
+      if (safeString(data[i][0]) === safeString(fileId)) {
+        sheet.getRange(i + 1, 1, 1, 6).setValues([rowData]);
+        return;
+      }
+    }
+    sheet.appendRow(rowData);
+  } catch (e) {}
+}
+
+function syncAllAssetReferences() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const appFolder = getOrCreateAppFolder();
+    const assetFolder = getOrCreateAssetsFolder(appFolder);
+    const ss = getSpreadsheetInstance();
+
+    let migratedCount = 0;
+    let syncedCount = 0;
+
+    const configSheet = ss.getSheetByName("Config");
+    if (configSheet && configSheet.getLastRow() > 1) {
+      const logoVal = safeString(configSheet.getRange(2, 3).getValue());
+      if (logoVal.startsWith("data:image/")) {
+        const resLogo = saveImageAssetToDrive(logoVal, "LOGO_INSTANSI", "CONFIG_LOGO", "MAIN");
+        if (resLogo.url) {
+          configSheet.getRange(2, 3).setValue(resLogo.url);
+          migratedCount++;
+        }
+      } else if (logoVal) {
+        const match = logoVal.match(/[-\w]{25,}/);
+        if (match) {
+          syncAssetRecord(match[0], "LOGO_INSTANSI", "CONFIG_LOGO", "MAIN", logoVal);
+          syncedCount++;
+        }
+      }
+    }
+
+    const soalSheet = ss.getSheetByName("Soal");
+    if (soalSheet && soalSheet.getLastRow() > 1) {
+      const soalData = soalSheet.getDataRange().getValues();
+      for (let i = 1; i < soalData.length; i++) {
+        const idMapel = safeString(soalData[i][0]);
+        const imgVal = safeString(soalData[i][7]);
+        if (!imgVal) continue;
+
+        if (imgVal.startsWith("data:image/")) {
+          const resImg = saveImageAssetToDrive(imgVal, "SOAL", "SOAL", `${idMapel}_ROW_${i + 1}`);
+          if (resImg.url) {
+            soalSheet.getRange(i + 1, 8).setValue(resImg.url);
+            migratedCount++;
+          }
+        } else {
+          const match = imgVal.match(/[-\w]{25,}/);
+          if (match) {
+            syncAssetRecord(match[0], `SOAL_${idMapel}_ROW_${i + 1}`, "SOAL", `${idMapel}_ROW_${i + 1}`, imgVal);
+            syncedCount++;
+          }
+        }
+      }
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return {
+      success: true,
+      message: `Sinkronisasi aset selesai. Migrasi Base64->Drive: ${migratedCount}, Referensi tersinkron: ${syncedCount}.`,
+      appFolderId: appFolder.getId(),
+      assetFolderId: assetFolder.getId(),
+      spreadsheetId: ss.getId()
+    };
+  } catch (e) {
+    return { success: false, message: "Gagal sinkronisasi aset: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+
+/* ============================================================================
+ * MODUL 4: INISIALISASI DATABASE & AUTENTIKASI
+ * ============================================================================ */
+
+function getInitialData() {
+  try {
+    const ssCheck = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ssCheck);
+
+    const cachedConfig = getMemoryCache("app_config");
+    if (cachedConfig) return { success: true, config: cachedConfig, syncVersion: getDataSyncVersion() };
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(15000);
+    try {
+      const appFolder = getOrCreateAppFolder();
+      const assetFolder = getOrCreateAssetsFolder(appFolder);
+      const ss = getOrCreateDatabaseSpreadsheet(appFolder);
+      ensureDatabaseHeadersAndDefaults(ss, appFolder.getId(), assetFolder.getId());
+
+      const configSheet = ss.getSheetByName("Config");
+      const configData = configSheet.getDataRange().getValues();
+      const row2 = configData.length > 1 ? configData[1] : [];
+      const configObj = {
+        namaSekolah: safeString(row2[0]) || "CBT SEKOLAH",
+        judulKegiatan: safeString(row2[1]) || "UJIAN KOMPETENSI SISWA PRO 2026",
+        logoId: safeString(row2[2]),
+        antiCheat: safeString(row2[3]) || "On",
+        fullscreen: safeString(row2[4]) || "On",
+        tampilNilai: safeString(row2[5]) || "Off",
+        autoSubmitExit: safeString(row2[6]) || "On",
+        appFolderId: safeString(row2[7]) || appFolder.getId(),
+        assetsFolderId: safeString(row2[8]) || assetFolder.getId(),
+        spreadsheetId: safeString(row2[9]) || ss.getId()
+      };
+
+      setMemoryCache("app_config", configObj, 21600);
+      return { success: true, config: configObj, syncVersion: getDataSyncVersion() };
+    } finally {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  } catch (error) {
+    return { success: false, message: "Gagal Inisialisasi Server: " + error.toString() };
+  }
+}
+
+function verifyLogin(username, password) {
+  try {
+    const uClean = safeString(username);
+    const pClean = safeString(password);
+
+    if (!uClean || !pClean) {
+      return { success: false, message: "Username/NIS dan Password wajib diisi." };
+    }
+
+    if (uClean === 'admin' && pClean === 'admin123') {
+      return { success: true, role: 'admin', userData: { nama: 'Master Administrator' } };
+    }
+
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+
+    const sheet = ss.getSheetByName("Siswa");
+    const currentLastRow = sheet ? sheet.getLastRow() : 0;
+    const syncVer = getDataSyncVersion();
+
+    let siswaMap = getMemoryCache("siswa_login_map");
+    const cachedMeta = getMemoryCache("siswa_login_meta");
+
+    if (!siswaMap || !cachedMeta || cachedMeta.lastRow !== currentLastRow || cachedMeta.syncVer !== syncVer) {
+      const data = currentLastRow > 0 ? sheet.getDataRange().getValues() : [[]];
+      siswaMap = {};
+
+      for (let i = 1; i < data.length; i++) {
+        const dbNis = safeString(data[i][0]);
+        if (!dbNis) continue;
+        siswaMap[dbNis] = {
+          nis: dbNis,
+          nama: safeString(data[i][1]),
+          kelas: safeString(data[i][2]),
+          tingkat: safeString(data[i][3]),
+          konsentrasi: safeString(data[i][4]),
+          statusBlokir: safeString(data[i][5])
+        };
+      }
+      setMemoryCache("siswa_login_map", siswaMap, 3600);
+      setMemoryCache("siswa_login_meta", { lastRow: currentLastRow, syncVer: syncVer }, 3600);
+    }
+
+    const student = siswaMap[uClean];
+    if (student && uClean === pClean) {
+      if (student.statusBlokir === "Blokir") {
+        return { success: false, message: "Akses Ditolak! Akun Anda terblokir karena pelanggaran keamanan. Hubungi Admin." };
+      }
+      return {
+        success: true,
+        role: 'siswa',
+        userData: {
+          nis: student.nis,
+          nama: student.nama,
+          kelas: student.kelas,
+          tingkat: student.tingkat,
+          konsentrasi: student.konsentrasi
+        }
+      };
+    }
+
+    return { success: false, message: "Akses Gagal! Username/NIS atau Password salah." };
+  } catch (error) {
+    return { success: false, message: "Login Error: " + error.toString() };
+  }
+}
+
+
+/* ============================================================================
+ * MODUL 5: MANAJEMEN TINGKAT (TAMBAH, EDIT, HAPUS & SINKRONISASI LINTAS SHEET)
+ * ============================================================================ */
+
+function getTingkatList(ssOpt) {
+  try {
+    const ss = ssOpt || getSpreadsheetInstance();
+    let sheet = ss.getSheetByName("Tingkat");
+    if (!sheet) {
+      getInitialData();
+      sheet = ss.getSheetByName("Tingkat");
+    }
+
+    const currentLastRow = sheet ? sheet.getLastRow() : 0;
+    const syncVer = getDataSyncVersion();
+    const cached = getMemoryCache("tingkat_list");
+    const cachedMeta = getMemoryCache("tingkat_list_meta");
+
+    if (cached && cachedMeta && cachedMeta.lastRow === currentLastRow && cachedMeta.syncVer === syncVer) {
+      return { success: true, data: cached };
+    }
+
+    const data = currentLastRow > 0 ? sheet.getDataRange().getValues() : [[]];
+    const list = [];
+    for (let i = 1; i < data.length; i++) {
+      const idT = safeString(data[i][0]);
+      if (!idT) continue;
+      list.push({
+        idTingkat: idT,
+        namaTingkat: safeString(data[i][1]) || ("Tingkat " + idT),
+        urutan: Number(data[i][2]) || i,
+        status: safeString(data[i][3]) || "Aktif"
+      });
+    }
+
+    list.sort((a, b) => a.urutan - b.urutan);
+    setMemoryCache("tingkat_list", list, 3600);
+    setMemoryCache("tingkat_list_meta", { lastRow: currentLastRow, syncVer: syncVer }, 3600);
+    return { success: true, data: list };
+  } catch (e) {
+    return { success: false, message: "Gagal mengambil data tingkat: " + e.toString(), data: [] };
+  }
+}
+
+function upsertTingkat(tObj, isEdit, oldIdTingkat) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const newId = safeString(tObj && tObj.idTingkat);
+    const namaTingkat = sanitizeSheetText(tObj && tObj.namaTingkat);
+    const urutan = Number(tObj && tObj.urutan) || 1;
+    const status = safeString(tObj && tObj.status) || "Aktif";
+    const targetOldId = safeString(oldIdTingkat) || newId;
+
+    if (!newId || !namaTingkat) {
+      return { success: false, message: "ID Tingkat dan Nama Tingkat wajib diisi!" };
+    }
+
+    const ss = getSpreadsheetInstance();
+    let sheet = ss.getSheetByName("Tingkat");
+    if (!sheet) {
+      getInitialData();
+      sheet = ss.getSheetByName("Tingkat");
+    }
+
+    const data = sheet.getDataRange().getValues();
+    const rowData = [newId, namaTingkat, urutan, status];
+
+    if (isEdit) {
+      let foundRow = -1;
+      for (let i = 1; i < data.length; i++) {
+        const curId = safeString(data[i][0]);
+        if (curId === targetOldId) {
+          foundRow = i + 1;
+        } else if (curId === newId && newId !== targetOldId) {
+          return { success: false, message: "ID Tingkat baru sudah digunakan oleh tingkat lain!" };
+        }
+      }
+
+      if (foundRow === -1) {
+        return { success: false, message: "Data Tingkat yang akan diedit tidak ditemukan." };
+      }
+
+      sheet.getRange(foundRow, 1, 1, 4).setValues([rowData]);
+
+      let syncedRecords = 0;
+      if (targetOldId !== newId) {
+        const syncTargets = [
+          { sheetName: "Siswa", colIdx: 4 },
+          { sheetName: "Mapel", colIdx: 3 },
+          { sheetName: "Soal", colIdx: 2 },
+          { sheetName: "Hasil", colIdx: 4 }
+        ];
+
+        syncTargets.forEach(target => {
+          const tSheet = ss.getSheetByName(target.sheetName);
+          if (!tSheet || tSheet.getLastRow() <= 1) return;
+          const lastR = tSheet.getLastRow();
+          const colRange = tSheet.getRange(2, target.colIdx, lastR - 1, 1);
+          const colVals = colRange.getValues();
+          let changed = false;
+
+          for (let r = 0; r < colVals.length; r++) {
+            if (safeString(colVals[r][0]) === targetOldId) {
+              colVals[r][0] = newId;
+              changed = true;
+              syncedRecords++;
+            }
+          }
+          if (changed) colRange.setValues(colVals);
+        });
+      }
+
+      SpreadsheetApp.flush();
+      clearMemoryCache();
+      return {
+        success: true,
+        message: targetOldId !== newId
+          ? `Tingkat diperbarui & disinkronkan ke ${syncedRecords} data terkait (Siswa/Mapel/Soal/Hasil)!`
+          : "Data Tingkat berhasil diperbarui!"
+      };
+    } else {
+      for (let i = 1; i < data.length; i++) {
+        if (safeString(data[i][0]) === newId) {
+          return { success: false, message: "ID Tingkat sudah terdaftar!" };
+        }
+      }
+      sheet.appendRow(rowData);
+      SpreadsheetApp.flush();
+      clearMemoryCache();
+      return { success: true, message: "Tingkat baru berhasil ditambahkan!" };
+    }
+  } catch (e) {
+    return { success: false, message: "Gagal menyimpan Tingkat: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function deleteTingkat(idTingkat, actionMode, replacementTingkat) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const targetId = safeString(idTingkat);
+    const mode = safeString(actionMode) || "check";
+    const repId = safeString(replacementTingkat);
+
+    if (!targetId) return { success: false, message: "ID Tingkat tidak valid." };
+
+    const ss = getSpreadsheetInstance();
+    const sheetTingkat = ss.getSheetByName("Tingkat");
+    if (!sheetTingkat) return { success: false, message: "Sheet Tingkat tidak ditemukan." };
+
+    const refs = { siswa: 0, mapel: 0, soal: 0, hasil: 0 };
+    const checkCounts = [
+      { key: "siswa", name: "Siswa", col: 3 },
+      { key: "mapel", name: "Mapel", col: 2 },
+      { key: "soal", name: "Soal", col: 1 },
+      { key: "hasil", name: "Hasil", col: 3 }
+    ];
+
+    checkCounts.forEach(c => {
+      const sh = ss.getSheetByName(c.name);
+      if (!sh || sh.getLastRow() <= 1) return;
+      const vals = sh.getDataRange().getValues();
+      for (let i = 1; i < vals.length; i++) {
+        if (safeString(vals[i][c.col]) === targetId) refs[c.key]++;
+      }
+    });
+
+    const totalRefs = refs.siswa + refs.mapel + refs.soal + refs.hasil;
+
+    if (totalRefs > 0 && mode === "check") {
+      return {
+        success: false,
+        requiresAction: true,
+        refs: refs,
+        message: `Tingkat "${targetId}" masih digunakan pada ${refs.siswa} Siswa, ${refs.mapel} Mapel, ${refs.soal} Soal, dan ${refs.hasil} Hasil. Silakan pilih Tingkat Pengganti atau kosongkan data terkait terlebih dahulu.`
+      };
+    }
+
+    if (totalRefs > 0 && mode === "reassign") {
+      if (!repId || repId === targetId) {
+        return { success: false, message: "Tingkat pengganti tidak valid." };
+      }
+      const syncTargets = [
+        { sheetName: "Siswa", colIdx: 4 },
+        { sheetName: "Mapel", colIdx: 3 },
+        { sheetName: "Soal", colIdx: 2 },
+        { sheetName: "Hasil", colIdx: 4 }
+      ];
+      syncTargets.forEach(t => {
+        const sh = ss.getSheetByName(t.sheetName);
+        if (!sh || sh.getLastRow() <= 1) return;
+        const lastR = sh.getLastRow();
+        const rng = sh.getRange(2, t.colIdx, lastR - 1, 1);
+        const vals = rng.getValues();
+        let changed = false;
+        for (let r = 0; r < vals.length; r++) {
+          if (safeString(vals[r][0]) === targetId) {
+            vals[r][0] = repId;
+            changed = true;
+          }
+        }
+        if (changed) rng.setValues(vals);
+      });
+    } else if (totalRefs > 0 && mode === "cascade") {
+      const cascadeTargets = [
+        { sheetName: "Siswa", colIdx: 3 },
+        { sheetName: "Mapel", colIdx: 2 },
+        { sheetName: "Soal", colIdx: 1 },
+        { sheetName: "Hasil", colIdx: 3 }
+      ];
+      cascadeTargets.forEach(t => {
+        const sh = ss.getSheetByName(t.sheetName);
+        if (!sh || sh.getLastRow() <= 1) return;
+        const vals = sh.getDataRange().getValues();
+        for (let i = vals.length - 1; i > 0; i--) {
+          if (safeString(vals[i][t.colIdx]) === targetId) {
+            sh.deleteRow(i + 1);
+          }
+        }
+      });
+    }
+
+    const dataT = sheetTingkat.getDataRange().getValues();
+    for (let i = 1; i < dataT.length; i++) {
+      if (safeString(dataT[i][0]) === targetId) {
+        sheetTingkat.deleteRow(i + 1);
+        SpreadsheetApp.flush();
+        clearMemoryCache();
+        return { success: true, message: `Tingkat "${targetId}" berhasil dihapus dan disinkronkan!` };
+      }
+    }
+
+    return { success: false, message: "Data Tingkat tidak ditemukan." };
+  } catch (e) {
+    return { success: false, message: "Gagal menghapus Tingkat: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+
+/* ============================================================================
+ * MODUL 6: WORKSPACE ADMIN, DASHBOARD ANALYTICS & CRUD MASTER
+ * ============================================================================ */
+
+function getMapelListCached(ssOpt, forceSync) {
+  const ss = ssOpt || getSpreadsheetInstance();
+  const sheetMapel = ss.getSheetByName("Mapel");
+  const currentLastRow = sheetMapel ? sheetMapel.getLastRow() : 0;
+  const syncVer = getDataSyncVersion();
+
+  let listMapel = !forceSync ? getMemoryCache("mapel_list_all") : null;
+  const cachedMeta = !forceSync ? getMemoryCache("mapel_list_meta") : null;
+
+  if (listMapel && cachedMeta && cachedMeta.lastRow === currentLastRow && cachedMeta.syncVer === syncVer) {
+    let needsSheetSync = false;
+    for (let i = 0; i < listMapel.length; i++) {
+      if (listMapel[i].autoJadwal === "Otomatis") {
+        const evaluated = evaluateScheduleStatus(listMapel[i].jadwal, listMapel[i].jadwalSelesai, listMapel[i].durasi);
+        if (evaluated !== listMapel[i].statusAktif) {
+          needsSheetSync = true;
+          break;
+        }
+      }
+    }
+    if (!needsSheetSync) return listMapel;
+    syncJadwalUjianOtomatis();
+  } else if (forceSync) {
+    syncJadwalUjianOtomatis();
+  }
+
+  if (!sheetMapel || sheetMapel.getLastRow() <= 1) {
+    setMemoryCache("mapel_list_all", [], 1800);
+    setMemoryCache("mapel_list_meta", { lastRow: currentLastRow, syncVer: getDataSyncVersion() }, 1800);
+    return [];
+  }
+
+  const lastRow = sheetMapel.getLastRow();
+  const lastCol = Math.max(9, sheetMapel.getLastColumn());
+  const mapelData = sheetMapel.getRange(1, 1, lastRow, lastCol).getValues();
+  listMapel = [];
+  let statusUpdates = [];
+
+  for (let i = 1; i < mapelData.length; i++) {
+    const idM = safeString(mapelData[i][0]);
+    if (!idM) continue;
+    const jadwalMulai = formatDateTimeLocal(mapelData[i][3]);
+    const durasi = safeString(mapelData[i][4]);
+    const jadwalSelesai = formatDateTimeLocal(mapelData[i][7]);
+    const autoJadwal = safeString(mapelData[i][8]) || "Manual";
+    let status = safeString(mapelData[i][6]);
+
+    if (autoJadwal === "Otomatis") {
+      const targetStatus = evaluateScheduleStatus(mapelData[i][3], mapelData[i][7], mapelData[i][4]);
+      if (status !== targetStatus) {
+        status = targetStatus;
+        statusUpdates.push({ row: i + 1, status: targetStatus });
+      }
+    }
+
+    listMapel.push({
+      idMapel: idM,
+      namaMapel: safeString(mapelData[i][1]),
+      tingkat: safeString(mapelData[i][2]),
+      jadwal: jadwalMulai,
+      durasi: durasi,
+      acakSoal: safeString(mapelData[i][5]),
+      statusAktif: status,
+      jadwalSelesai: jadwalSelesai,
+      autoJadwal: autoJadwal
+    });
+  }
+
+  if (statusUpdates.length > 0) {
+    statusUpdates.forEach(u => {
+      sheetMapel.getRange(u.row, 7).setValue(u.status);
+    });
+    SpreadsheetApp.flush();
+    clearMemoryCache("admin_workspace");
+  }
+
+  setMemoryCache("mapel_list_all", listMapel, 1800);
+  setMemoryCache("mapel_list_meta", { lastRow: lastRow, syncVer: getDataSyncVersion() }, 1800);
+  return listMapel;
+}
+
+function getDashboardAnalytics(ssOpt) {
+  try {
+    const ss = ssOpt || getSpreadsheetInstance();
+    const listTingkat = getTingkatList(ss).data || [];
+    const listMapel = getMapelListCached(ss, true) || [];
+
+    const tingkatNameMap = {};
+    listTingkat.forEach(t => { tingkatNameMap[t.idTingkat] = t.namaTingkat; });
+
+    const mapelInfoMap = {};
+    listMapel.forEach(m => {
+      mapelInfoMap[m.idMapel] = {
+        idMapel: m.idMapel,
+        namaMapel: m.namaMapel,
+        tingkat: m.tingkat
+      };
+    });
+
+    const aggTingkat = {};
+    const aggMapel = {};
+
+    listTingkat.forEach(t => {
+      aggTingkat[t.idTingkat] = {
+        tingkat: t.idTingkat, namaTingkat: t.namaTingkat,
+        jumlah: 0, totalSkor: 0, tertinggi: null, terendah: null
+      };
+    });
+
+    listMapel.forEach(m => {
+      aggMapel[m.idMapel] = {
+        idMapel: m.idMapel, namaMapel: m.namaMapel, tingkat: m.tingkat,
+        jumlah: 0, totalSkor: 0, tertinggi: null, terendah: null
+      };
+    });
+
+    const sheetHasil = ss.getSheetByName("Hasil");
+    if (sheetHasil && sheetHasil.getLastRow() > 1) {
+      const lastRow = sheetHasil.getLastRow();
+      const lastCol = sheetHasil.getLastColumn();
+      const hasilCols = sheetHasil.getRange(2, 1, lastRow - 1, lastCol).getValues();
+
+      for (let i = 0; i < hasilCols.length; i++) {
+        if (!isValidHasilRow(hasilCols[i], lastCol)) continue;
+        const tingkat = safeString(hasilCols[i][3]) || "-";
+        const idMapel = safeString(hasilCols[i][4]) || "-";
+        const skorStr = safeString(hasilCols[i][5]);
+        if (skorStr === "") continue;
+        const skorNum = Number(skorStr);
+        if (isNaN(skorNum)) continue;
+
+        if (!aggTingkat[tingkat]) {
+          aggTingkat[tingkat] = {
+            tingkat: tingkat, namaTingkat: tingkatNameMap[tingkat] || ("Tingkat " + tingkat),
+            jumlah: 0, totalSkor: 0, tertinggi: null, terendah: null
+          };
+        }
+        const tBucket = aggTingkat[tingkat];
+        tBucket.jumlah += 1;
+        tBucket.totalSkor += skorNum;
+        if (tBucket.tertinggi === null || skorNum > tBucket.tertinggi) tBucket.tertinggi = skorNum;
+        if (tBucket.terendah === null || skorNum < tBucket.terendah) tBucket.terendah = skorNum;
+
+        if (!aggMapel[idMapel]) {
+          const mInfo = mapelInfoMap[idMapel];
+          aggMapel[idMapel] = {
+            idMapel: idMapel, namaMapel: mInfo ? mInfo.namaMapel : idMapel,
+            tingkat: mInfo ? mInfo.tingkat : tingkat,
+            jumlah: 0, totalSkor: 0, tertinggi: null, terendah: null
+          };
+        }
+        const mBucket = aggMapel[idMapel];
+        mBucket.jumlah += 1;
+        mBucket.totalSkor += skorNum;
+        if (mBucket.tertinggi === null || skorNum > mBucket.tertinggi) mBucket.tertinggi = skorNum;
+        if (mBucket.terendah === null || skorNum < mBucket.terendah) mBucket.terendah = skorNum;
+      }
+    }
+
+    const perTingkat = Object.keys(aggTingkat).map(k => {
+      const b = aggTingkat[k];
+      return {
+        tingkat: b.tingkat, namaTingkat: b.namaTingkat, jumlah: b.jumlah,
+        rataRata: b.jumlah > 0 ? Math.round((b.totalSkor / b.jumlah) * 100) / 100 : 0,
+        tertinggi: b.tertinggi !== null ? b.tertinggi : 0,
+        terendah: b.terendah !== null ? b.terendah : 0
+      };
+    });
+
+    const perMapel = Object.keys(aggMapel).map(k => {
+      const b = aggMapel[k];
+      return {
+        idMapel: b.idMapel, namaMapel: b.namaMapel, tingkat: b.tingkat, jumlah: b.jumlah,
+        rataRata: b.jumlah > 0 ? Math.round((b.totalSkor / b.jumlah) * 100) / 100 : 0,
+        tertinggi: b.tertinggi !== null ? b.tertinggi : 0,
+        terendah: b.terendah !== null ? b.terendah : 0
+      };
+    });
+
+    const analytics = { perTingkat: perTingkat, perMapel: perMapel };
+    setMemoryCache("dashboard_analytics", analytics, 120);
+    return analytics;
+  } catch (e) {
+    return { perTingkat: [], perMapel: [] };
+  }
+}
+
+function getAdminWorkspaceData() {
+  try {
+    syncJadwalUjianOtomatis();
+
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+
+    const siswaSheet = ss.getSheetByName("Siswa");
+    const siswaData = siswaSheet && siswaSheet.getLastRow() > 0 ? siswaSheet.getDataRange().getValues() : [[]];
+
+    const mapelSheet = ss.getSheetByName("Mapel");
+    const mapelData = mapelSheet && mapelSheet.getLastRow() > 0 ? mapelSheet.getDataRange().getValues() : [[]];
+
+    const soalSheet = ss.getSheetByName("Soal");
+    const soalLastCol = soalSheet ? Math.max(9, soalSheet.getLastColumn()) : 9;
+    const soalData = (soalSheet && soalSheet.getLastRow() > 0)
+      ? soalSheet.getRange(1, 1, soalSheet.getLastRow(), soalLastCol).getValues()
+      : [[]];
+
+    const configSheet = ss.getSheetByName("Config");
+    const configData = configSheet && configSheet.getLastRow() > 0 ? configSheet.getDataRange().getValues() : [[]];
+
+    const tingkatRes = getTingkatList(ss);
+    const listTingkat = tingkatRes.success ? tingkatRes.data : [];
+
+    const listSiswa = [];
+    const siswaLoginMap = {};
+    const uniqueKelas = new Set();
+    for (let i = 1; i < siswaData.length; i++) {
+      const nisStr = safeString(siswaData[i][0]);
+      if (!nisStr) continue;
+
+      const kelasStr = safeString(siswaData[i][2]);
+      if (kelasStr) uniqueKelas.add(kelasStr.toLowerCase());
+      const sObj = {
+        nis: nisStr,
+        nama: safeString(siswaData[i][1]),
+        kelas: kelasStr,
+        tingkat: safeString(siswaData[i][3]),
+        konsentrasi: safeString(siswaData[i][4]),
+        statusBlokir: safeString(siswaData[i][5]),
+        pelanggaran: safeString(siswaData[i][6]) || "0"
+      };
+      listSiswa.push(sObj);
+      siswaLoginMap[nisStr] = sObj;
+    }
+
+    const syncVer = getDataSyncVersion();
+    setMemoryCache("siswa_login_map", siswaLoginMap, 3600);
+    setMemoryCache("siswa_login_meta", { lastRow: siswaSheet ? siswaSheet.getLastRow() : 0, syncVer: syncVer }, 3600);
+
+    const mapelSoalCount = {};
+    const listSoal = [];
+    for (let i = 1; i < soalData.length; i++) {
+      const idM = safeString(soalData[i][0]);
+      if (!idM) continue;
+      mapelSoalCount[idM] = (mapelSoalCount[idM] || 0) + 1;
+      const rawNoUrut = safeString(soalData[i][8]);
+      listSoal.push({
+        rowIndex: i + 1,
+        noUrut: rawNoUrut || String(mapelSoalCount[idM]),
+        idMapel: idM,
+        tingkat: safeString(soalData[i][1]),
+        tipe: safeString(soalData[i][2]),
+        pertanyaan: safeString(soalData[i][3]),
+        opsi: safeString(soalData[i][4]),
+        kunci: safeString(soalData[i][5]),
+        bobot: safeString(soalData[i][6]),
+        gambar: safeString(soalData[i][7])
+      });
+    }
+
+    const listMapel = [];
+    let aktifCount = 0;
+    for (let i = 1; i < mapelData.length; i++) {
+      const idM = safeString(mapelData[i][0]);
+      if (!idM) continue;
+      const status = safeString(mapelData[i][6]);
+      if (status === "Aktif") aktifCount++;
+      listMapel.push({
+        idMapel: idM,
+        namaMapel: safeString(mapelData[i][1]),
+        tingkat: safeString(mapelData[i][2]),
+        jadwal: formatDateTimeLocal(mapelData[i][3]),
+        durasi: safeString(mapelData[i][4]),
+        acakSoal: safeString(mapelData[i][5]),
+        statusAktif: status,
+        jadwalSelesai: formatDateTimeLocal(mapelData[i][7]),
+        autoJadwal: safeString(mapelData[i][8]) || "Manual",
+        jumlahSoal: mapelSoalCount[idM] || 0
+      });
+    }
+
+    const cfgRow = configData.length > 1 ? configData[1] : [];
+    const configSettings = {
+      namaSekolah: safeString(cfgRow[0]),
+      judulKegiatan: safeString(cfgRow[1]),
+      logoId: safeString(cfgRow[2]),
+      antiCheat: safeString(cfgRow[3]) || "On",
+      fullscreen: safeString(cfgRow[4]) || "On",
+      tampilNilai: safeString(cfgRow[5]) || "Off",
+      autoSubmitExit: safeString(cfgRow[6]) || "On",
+      appFolderId: safeString(cfgRow[7]) || getScriptProp(PROP_KEYS.APP_FOLDER_ID),
+      assetsFolderId: safeString(cfgRow[8]) || getScriptProp(PROP_KEYS.ASSET_FOLDER_ID),
+      spreadsheetId: safeString(cfgRow[9]) || ss.getId()
+    };
+
+    const dashboardAnalytics = getDashboardAnalytics(ss);
+
+    const result = {
+      success: true,
+      syncVersion: syncVer,
+      fingerprint: getSheetFingerprint(ss),
+      stats: {
+        totalSiswa: listSiswa.length,
+        totalMapel: listMapel.length,
+        mapelAktif: aktifCount,
+        totalSoal: listSoal.length,
+        totalKelas: uniqueKelas.size,
+        totalTingkat: listTingkat.length
+      },
+      tingkat: listTingkat,
+      siswa: listSiswa,
+      mapel: listMapel,
+      soal: listSoal,
+      config: configSettings,
+      dashboardAnalytics: dashboardAnalytics
+    };
+
+    setMemoryCache("admin_workspace", result, 1800);
+    return result;
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+function simpanPengaturan(namaSekolah, judul, logoBase64, antiCheat, fullscreen, tampilNilai, autoSubmitExit) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Config");
+    const data = sheet.getDataRange().getValues();
+
+    let finalLogoRef = safeString(logoBase64);
+    if (finalLogoRef.startsWith("data:image/")) {
+      const uploadRes = saveImageAssetToDrive(finalLogoRef, "LOGO_SEKOLAH", "CONFIG_LOGO", "MAIN");
+      finalLogoRef = uploadRes.url || finalLogoRef;
+    }
+
+    const appFolderId = getScriptProp(PROP_KEYS.APP_FOLDER_ID);
+    const assetFolderId = getScriptProp(PROP_KEYS.ASSET_FOLDER_ID);
+
+    const rowValues = [
+      sanitizeSheetText(namaSekolah),
+      sanitizeSheetText(judul),
+      finalLogoRef,
+      safeString(antiCheat) || "On",
+      safeString(fullscreen) || "On",
+      safeString(tampilNilai) || "Off",
+      safeString(autoSubmitExit) || "On",
+      appFolderId,
+      assetFolderId,
+      ss.getId()
+    ];
+
+    if (data.length > 1) {
+      sheet.getRange(2, 1, 1, 10).setValues([rowValues]);
+    } else {
+      sheet.appendRow(rowValues);
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return { success: true, message: "Pengaturan, identitas sekolah, dan aset logo berhasil diperbarui!" };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function upsertSiswa(sObj, isEdit) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    if (!sObj || !safeString(sObj.nis) || !safeString(sObj.nama)) {
+      return { success: false, message: "NIS dan Nama Siswa wajib diisi!" };
+    }
+
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Siswa");
+    const data = sheet.getDataRange().getValues();
+    const rowData = [
+      safeString(sObj.nis),
+      sanitizeSheetText(sObj.nama),
+      sanitizeSheetText(sObj.kelas),
+      safeString(sObj.tingkat),
+      sanitizeSheetText(sObj.konsentrasi),
+      "",
+      "0"
+    ];
+
+    if (isEdit) {
+      for (let i = 1; i < data.length; i++) {
+        if (safeString(data[i][0]) === safeString(sObj.nis)) {
+          rowData[5] = safeString(data[i][5]);
+          rowData[6] = safeString(data[i][6]);
+          sheet.getRange(i + 1, 1, 1, 7).setValues([rowData]);
+          SpreadsheetApp.flush();
+          clearMemoryCache();
+          return { success: true, message: "Siswa berhasil diperbarui!" };
+        }
+      }
+      return { success: false, message: "Data siswa tidak ditemukan." };
+    } else {
+      for (let i = 1; i < data.length; i++) {
+        if (safeString(data[i][0]) === safeString(sObj.nis)) {
+          return { success: false, message: "NIS sudah terdaftar!" };
+        }
+      }
+      sheet.appendRow(rowData);
+      SpreadsheetApp.flush();
+      clearMemoryCache();
+      return { success: true, message: "Siswa baru ditambahkan!" };
+    }
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function importSiswaMassal(dataArray) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    if (!Array.isArray(dataArray) || dataArray.length === 0) {
+      return { success: false, message: "Data import siswa kosong." };
+    }
+
+    const ss = getSpreadsheetInstance();
+    let sheet = ss.getSheetByName("Siswa");
+    if (!sheet) {
+      getInitialData();
+      sheet = ss.getSheetByName("Siswa");
+    }
+
+    const lastRow = sheet.getLastRow();
+    const existingData = lastRow > 0 ? sheet.getDataRange().getValues() : [[]];
+    const existingNisRowMap = {};
+
+    for (let i = 1; i < existingData.length; i++) {
+      const eNis = safeString(existingData[i][0]);
+      if (eNis) {
+        existingNisRowMap[eNis] = {
+          rowIdx: i,
+          statusBlokir: safeString(existingData[i][5]),
+          pelanggaran: safeString(existingData[i][6]) || "0"
+        };
+      }
+    }
+
+    const dedupMap = {};
+    const orderedNis = [];
+    for (let i = 0; i < dataArray.length; i++) {
+      const item = dataArray[i];
+      let nis = "", nama = "", kelas = "", tingkat = "", konsentrasi = "";
+      if (Array.isArray(item)) {
+        nis = safeString(item[0]);
+        nama = sanitizeSheetText(item[1]);
+        kelas = sanitizeSheetText(item[2]);
+        tingkat = safeString(item[3]);
+        konsentrasi = sanitizeSheetText(item[4]);
+      } else if (item && typeof item === 'object') {
+        nis = safeString(item.nis);
+        nama = sanitizeSheetText(item.nama);
+        kelas = sanitizeSheetText(item.kelas);
+        tingkat = safeString(item.tingkat);
+        konsentrasi = sanitizeSheetText(item.konsentrasi);
+      }
+
+      if (!nis || !nama) continue;
+      if (!dedupMap[nis]) orderedNis.push(nis);
+      dedupMap[nis] = { nis, nama, kelas, tingkat, konsentrasi };
+    }
+
+    if (orderedNis.length === 0) {
+      return { success: false, message: "Tidak ada baris siswa valid (NIS dan Nama wajib terisi)." };
+    }
+
+    const rowsToAppend = [];
+    let updatedCount = 0;
+    let hasExistingUpdates = false;
+
+    orderedNis.forEach(nisKey => {
+      const s = dedupMap[nisKey];
+      if (existingNisRowMap[nisKey]) {
+        const ref = existingNisRowMap[nisKey];
+        existingData[ref.rowIdx][0] = s.nis;
+        existingData[ref.rowIdx][1] = s.nama;
+        existingData[ref.rowIdx][2] = s.kelas;
+        existingData[ref.rowIdx][3] = s.tingkat;
+        existingData[ref.rowIdx][4] = s.konsentrasi;
+        existingData[ref.rowIdx][5] = ref.statusBlokir;
+        existingData[ref.rowIdx][6] = ref.pelanggaran;
+        hasExistingUpdates = true;
+        updatedCount++;
+      } else {
+        rowsToAppend.push([s.nis, s.nama, s.kelas, s.tingkat, s.konsentrasi, "", "0"]);
+      }
+    });
+
+    if (hasExistingUpdates && existingData.length > 1) {
+      const updateBody = existingData.slice(1).map(r => [
+        safeString(r[0]),
+        safeString(r[1]),
+        safeString(r[2]),
+        safeString(r[3]),
+        safeString(r[4]),
+        safeString(r[5]),
+        safeString(r[6]) || "0"
+      ]);
+      sheet.getRange(2, 1, updateBody.length, 7).setValues(updateBody);
+    }
+
+    if (rowsToAppend.length > 0) {
+      const startAppendRow = Math.max(2, sheet.getLastRow() + 1);
+      sheet.getRange(startAppendRow, 1, rowsToAppend.length, 7).setValues(rowsToAppend);
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return {
+      success: true,
+      added: rowsToAppend.length,
+      updated: updatedCount,
+      message: `Import Siswa selesai! ${rowsToAppend.length} siswa baru ditambahkan` +
+        (updatedCount > 0 ? ` dan ${updatedCount} siswa diperbarui.` : ".")
+    };
+  } catch (e) {
+    return { success: false, message: "Gagal mengimpor data siswa: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function deleteSiswa(nis) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Siswa");
+    const data = sheet.getDataRange().getValues();
+    const targetId = safeString(nis);
+    for (let i = 1; i < data.length; i++) {
+      if (safeString(data[i][0]) === targetId) {
+        sheet.deleteRow(i + 1);
+        SpreadsheetApp.flush();
+        clearMemoryCache();
+        return { success: true, message: "Siswa berhasil dihapus!" };
+      }
+    }
+    return { success: false, message: "Data tidak ditemukan." };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function upsertMapel(mObj, isEdit) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    if (!mObj || !safeString(mObj.idMapel) || !safeString(mObj.namaMapel)) {
+      return { success: false, message: "ID Mapel dan Nama Mapel wajib diisi!" };
+    }
+
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Mapel");
+    const data = sheet.getDataRange().getValues();
+
+    const autoJadwal = safeString(mObj.autoJadwal) || "Manual";
+    const jadwalMulai = safeString(mObj.jadwal);
+    const jadwalSelesai = safeString(mObj.jadwalSelesai);
+    let statusAktif = safeString(mObj.statusAktif) || "Aktif";
+
+    if (autoJadwal === "Otomatis") {
+      statusAktif = evaluateScheduleStatus(jadwalMulai, jadwalSelesai, mObj.durasi);
+    }
+
+    const rowData = [
+      safeString(mObj.idMapel),
+      sanitizeSheetText(mObj.namaMapel),
+      safeString(mObj.tingkat),
+      jadwalMulai,
+      safeString(mObj.durasi),
+      safeString(mObj.acakSoal) || "Acak",
+      statusAktif,
+      jadwalSelesai,
+      autoJadwal
+    ];
+
+    if (isEdit) {
+      for (let i = 1; i < data.length; i++) {
+        if (safeString(data[i][0]) === safeString(mObj.idMapel)) {
+          sheet.getRange(i + 1, 1, 1, 9).setValues([rowData]);
+          SpreadsheetApp.flush();
+          clearMemoryCache();
+          return { success: true, message: "Mata pelajaran diperbarui!" };
+        }
+      }
+      return { success: false, message: "Data mata pelajaran tidak ditemukan." };
+    } else {
+      for (let i = 1; i < data.length; i++) {
+        if (safeString(data[i][0]) === safeString(mObj.idMapel)) {
+          return { success: false, message: "ID Mapel sudah ada!" };
+        }
+      }
+      sheet.appendRow(rowData);
+      SpreadsheetApp.flush();
+      clearMemoryCache();
+      return { success: true, message: "Mata pelajaran ditambahkan!" };
+    }
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function deleteMapel(idMapel) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Mapel");
+    const data = sheet.getDataRange().getValues();
+    for (let i = 1; i < data.length; i++) {
+      if (safeString(data[i][0]) === safeString(idMapel)) {
+        sheet.deleteRow(i + 1);
+        SpreadsheetApp.flush();
+        clearMemoryCache();
+        return { success: true, message: "Mapel berhasil dihapus!" };
+      }
+    }
+    return { success: false, message: "Data tidak ditemukan." };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function upsertSoal(soalObj, rowIndex) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    if (!soalObj || !safeString(soalObj.idMapel) || !safeString(soalObj.pertanyaan)) {
+      return { success: false, message: "Mapel dan teks pertanyaan wajib diisi!" };
+    }
+
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Soal");
+    if (sheet.getLastRow() > 0 && sheet.getLastColumn() < 9) {
+      sheet.getRange(1, 9).setValue("No_Urut")
+        .setFontWeight("bold").setBackground("#0056b3").setFontColor("#ffffff")
+        .setHorizontalAlignment("center").setFontFamily("Arial");
+    }
+
+    const idMapelClean = safeString(soalObj.idMapel);
+    const refRow = (rowIndex && Number(rowIndex) > 1) ? Number(rowIndex) : (sheet.getLastRow() + 1);
+    const refId = `${idMapelClean}_ROW_${refRow}`;
+
+    let noUrutVal = safeString(soalObj.noUrut);
+    if (!noUrutVal) {
+      let maxNo = 0;
+      let countMapel = 0;
+      if (sheet.getLastRow() > 1) {
+        const lastCol = Math.max(9, sheet.getLastColumn());
+        const existingData = sheet.getRange(2, 1, sheet.getLastRow() - 1, lastCol).getValues();
+        for (let i = 0; i < existingData.length; i++) {
+          if (safeString(existingData[i][0]) === idMapelClean) {
+            countMapel++;
+            const n = Number(existingData[i][8]);
+            if (!isNaN(n) && n > maxNo) maxNo = n;
+          }
+        }
+      }
+      noUrutVal = String(Math.max(maxNo, countMapel) + 1);
+    }
+
+    let finalGambarUrl = safeString(soalObj.gambar);
+    if (finalGambarUrl.startsWith("data:image/")) {
+      const uploadRes = saveImageAssetToDrive(finalGambarUrl, "SOAL", "SOAL", refId);
+      finalGambarUrl = uploadRes.url || finalGambarUrl;
+    } else if (finalGambarUrl) {
+      saveImageAssetToDrive(finalGambarUrl, "SOAL", "SOAL", refId);
+    }
+
+    const rowData = [
+      idMapelClean,
+      safeString(soalObj.tingkat),
+      normalizeTipeSoal(soalObj.tipe),
+      sanitizeSheetText(soalObj.pertanyaan),
+      safeString(soalObj.opsi),
+      safeString(soalObj.kunci),
+      safeString(soalObj.bobot) || "1",
+      finalGambarUrl,
+      noUrutVal
+    ];
+
+    if (rowIndex && Number(rowIndex) > 1) {
+      sheet.getRange(Number(rowIndex), 1, 1, 9).setValues([rowData]);
+    } else {
+      sheet.appendRow(rowData);
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return { success: true, message: "Butir soal, nomor urut, dan aset gambar berhasil disimpan!" };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function importSoalMassal(dataArray) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    if (!Array.isArray(dataArray) || dataArray.length === 0) {
+      return { success: false, message: "Data import kosong." };
+    }
+
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Soal");
+    if (sheet.getLastRow() > 0 && sheet.getLastColumn() < 9) {
+      sheet.getRange(1, 9).setValue("No_Urut")
+        .setFontWeight("bold").setBackground("#0056b3").setFontColor("#ffffff")
+        .setHorizontalAlignment("center").setFontFamily("Arial");
+    }
+
+    const mapelMaxNo = {};
+    if (sheet.getLastRow() > 1) {
+      const lastCol = Math.max(9, sheet.getLastColumn());
+      const existingSoal = sheet.getRange(2, 1, sheet.getLastRow() - 1, lastCol).getValues();
+      for (let i = 0; i < existingSoal.length; i++) {
+        const idM = safeString(existingSoal[i][0]);
+        if (!idM) continue;
+        const curMax = mapelMaxNo[idM] || 0;
+        const nVal = Number(existingSoal[i][8]);
+        mapelMaxNo[idM] = !isNaN(nVal) && nVal > curMax ? nVal : curMax + 1;
+      }
+    }
+
+    const startRow = sheet.getLastRow() + 1;
+
+    const cleanData = dataArray.map((row, idx) => {
+      const idM = safeString(row[0]);
+      const tingkat = safeString(row[1]);
+      const tipe = normalizeTipeSoal(row[2]);
+      const pertanyaan = sanitizeSheetText(row[3]);
+      const opsi = safeString(row[4]);
+      const kunci = safeString(row[5]);
+      const bobot = safeString(row[6]) || "1";
+
+      let imgCol = safeString(row[7]);
+      if (imgCol.startsWith("data:image/")) {
+        const up = saveImageAssetToDrive(imgCol, "SOAL_IMPORT", "SOAL", `${idM}_ROW_${startRow + idx}`);
+        imgCol = up.url || "";
+      }
+
+      let noUrut = safeString(row[8]);
+      if (!noUrut) {
+        mapelMaxNo[idM] = (mapelMaxNo[idM] || 0) + 1;
+        noUrut = String(mapelMaxNo[idM]);
+      } else {
+        const nParsed = Number(noUrut);
+        if (!isNaN(nParsed) && nParsed > (mapelMaxNo[idM] || 0)) {
+          mapelMaxNo[idM] = nParsed;
+        }
+      }
+
+      return [idM, tingkat, tipe, pertanyaan, opsi, kunci, bobot, imgCol, noUrut];
+    });
+
+    sheet.getRange(startRow, 1, cleanData.length, 9).setValues(cleanData);
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return { success: true, message: cleanData.length + " Butir soal berhasil diimpor!" };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function deleteSoal(rowIndex) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Soal");
+    if (rowIndex && Number(rowIndex) > 1) {
+      sheet.deleteRow(Number(rowIndex));
+      SpreadsheetApp.flush();
+      clearMemoryCache();
+      return { success: true, message: "Soal berhasil dihapus!" };
+    }
+    return { success: false, message: "Index tidak valid." };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function deleteSoalMassal(rowIndexes) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    if (!Array.isArray(rowIndexes) || rowIndexes.length === 0) {
+      return { success: false, message: "Tidak ada soal dipilih." };
+    }
+    const ss = getSpreadsheetInstance();
+    const sheet = ss.getSheetByName("Soal");
+    rowIndexes.sort((a, b) => b - a);
+    rowIndexes.forEach(index => {
+      if (Number(index) > 1) sheet.deleteRow(Number(index));
+    });
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+    return { success: true, message: rowIndexes.length + " Soal berhasil dihapus!" };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+
+/* ============================================================================
+ * MODUL 7: ENGINE PENJADWALAN UJIAN OTOMATIS & TRIGGER SINKRONISASI REAL-TIME
+ * ============================================================================ */
+
+function evaluateScheduleStatus(jadwalMulaiVal, jadwalSelesaiVal, durasiMenit) {
+  const now = new Date();
+  const startDt = parseDateTimeValue(jadwalMulaiVal);
+  if (!startDt) return "Tidak Aktif";
+
+  const endDt = parseDateTimeValue(jadwalSelesaiVal);
+  if (endDt) {
+    return (now.getTime() >= startDt.getTime() && now.getTime() <= endDt.getTime())
+      ? "Aktif"
+      : "Tidak Aktif";
+  }
+
+  return (now.getTime() >= startDt.getTime()) ? "Aktif" : "Tidak Aktif";
+}
+
+function syncJadwalUjianOtomatis() {
+  try {
+    const ss = getSpreadsheetInstance();
+    const sheetMapel = ss.getSheetByName("Mapel");
+    if (!sheetMapel || sheetMapel.getLastRow() <= 1) {
+      return { success: true, updated: 0 };
+    }
+
+    const lastRow = sheetMapel.getLastRow();
+    const lastCol = Math.max(9, sheetMapel.getLastColumn());
+    const data = sheetMapel.getRange(1, 1, lastRow, lastCol).getValues();
+    let updatedCount = 0;
+
+    for (let i = 1; i < data.length; i++) {
+      const idM = safeString(data[i][0]);
+      if (!idM) continue;
+
+      const autoMode = safeString(data[i][8]);
+      if (autoMode !== "Otomatis") continue;
+
+      const currentStatus = safeString(data[i][6]);
+      const targetStatus = evaluateScheduleStatus(data[i][3], data[i][7], data[i][4]);
+
+      if (currentStatus !== targetStatus) {
+        sheetMapel.getRange(i + 1, 7).setValue(targetStatus);
+        updatedCount++;
+      }
+    }
+
+    if (updatedCount > 0) {
+      SpreadsheetApp.flush();
+      clearMemoryCache("admin_workspace");
+      clearMemoryCache("mapel_list_all");
+      clearMemoryCache("mapel_list_meta");
+    }
+
+    return { success: true, updated: updatedCount, message: `${updatedCount} jadwal mapel diperbarui otomatis.` };
+  } catch (e) {
+    return { success: false, message: "Sync Jadwal Error: " + e.toString(), updated: 0 };
+  }
+}
+
+function pasangTriggerJadwalOtomatis() {
+  try {
+    const existingTriggers = ScriptApp.getProjectTriggers();
+    const alreadyExists = existingTriggers.some(t => t.getHandlerFunction() === 'syncJadwalUjianOtomatis');
+    if (!alreadyExists) {
+      ScriptApp.newTrigger('syncJadwalUjianOtomatis')
+        .timeBased()
+        .everyMinutes(1)
+        .create();
+    }
+    return { success: true, message: "Trigger penjadwalan ujian otomatis aktif (setiap 1 menit)." };
+  } catch (e) {
+    return { success: false, message: "Gagal memasang trigger jadwal: " + e.toString() };
+  }
+}
+
+function hapusTriggerJadwalOtomatis() {
+  try {
+    const triggers = ScriptApp.getProjectTriggers();
+    triggers.forEach(t => {
+      if (t.getHandlerFunction() === 'syncJadwalUjianOtomatis') {
+        ScriptApp.deleteTrigger(t);
+      }
+    });
+    return { success: true, message: "Trigger jadwal otomatis dinonaktifkan." };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+/**
+ * Simple Trigger saat pengeditan sel langsung (jika script terikat Spreadsheet).
+ */
+function onEdit(e) {
+  handleSpreadsheetMutation(e);
+}
+
+/**
+ * Installable Trigger handler untuk event Edit pada Spreadsheet.
+ */
+function onSpreadsheetEdit(e) {
+  handleSpreadsheetMutation(e);
+}
+
+/**
+ * Installable Trigger handler untuk event Change pada Spreadsheet
+ * (menangkap penghapusan baris REMOVE_ROW, penambahan baris, dsb).
+ */
+function onSpreadsheetChange(e) {
+  handleSpreadsheetMutation(e);
+}
+
+/**
+ * Menghapus seluruh cache dan memperbarui versi sinkronisasi saat Sheet diubah.
+ */
+function handleSpreadsheetMutation(e) {
+  try {
+    clearMemoryCache();
+  } catch (err) {}
+}
+
+/**
+ * Memasang Installable Trigger (onChange & onEdit) secara terprogram ke Spreadsheet database.
+ */
+function pasangTriggerSinkronisasiRealtime() {
+  try {
+    const ss = getSpreadsheetInstance();
+    const ssId = ss.getId();
+    const existingTriggers = ScriptApp.getProjectTriggers();
+
+    if (!existingTriggers.some(t => t.getHandlerFunction() === 'onSpreadsheetChange')) {
+      ScriptApp.newTrigger('onSpreadsheetChange')
+        .forSpreadsheet(ssId)
+        .onChange()
+        .create();
+    }
+
+    if (!existingTriggers.some(t => t.getHandlerFunction() === 'onSpreadsheetEdit')) {
+      ScriptApp.newTrigger('onSpreadsheetEdit')
+        .forSpreadsheet(ssId)
+        .onEdit()
+        .create();
+    }
+
+    return { success: true, message: "Trigger sinkronisasi real-time (onChange & onEdit) aktif." };
+  } catch (e) {
+    return { success: false, message: "Gagal memasang trigger sinkronisasi: " + e.toString() };
+  }
+}
+
+/**
+ * Endpoint ringan untuk memantau perubahan data real-time dari sisi klien.
+ */
+function getRealtimeSyncStatus() {
+  try {
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+    return {
+      success: true,
+      syncVersion: getDataSyncVersion(),
+      fingerprint: getSheetFingerprint(ss),
+      serverTime: Date.now()
+    };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+
+/* ============================================================================
+ * MODUL 8: STUDENT WORKSPACE, EXAM ENGINE, SCORING, DAFTAR SUSULAN & SECURITY
+ * ============================================================================ */
+
+function getHasilSummaryMap(ssOpt, forceFresh) {
+  const ss = ssOpt || getSpreadsheetInstance();
+  const sheetHasil = ss.getSheetByName("Hasil");
+  const currentLastRow = sheetHasil ? sheetHasil.getLastRow() : 0;
+
+  if (!forceFresh) {
+    const cached = getMemoryCache("hasil_summary_map");
+    if (cached && cached._lastRow === currentLastRow && cached._ver === getHasilCacheVersion()) {
+      return cached.map;
+    }
+  }
+
+  const summaryMap = {};
+
+  if (sheetHasil && currentLastRow > 1) {
+    const lastCol = sheetHasil.getLastColumn();
+    const hasilData = sheetHasil.getRange(2, 1, currentLastRow - 1, lastCol).getValues();
+    for (let i = 0; i < hasilData.length; i++) {
+      if (!isValidHasilRow(hasilData[i], lastCol)) continue;
+      const sNis = safeString(hasilData[i][0]);
+      const idM = safeString(hasilData[i][4]);
+      if (sNis && idM) {
+        if (!summaryMap[sNis]) summaryMap[sNis] = {};
+        summaryMap[sNis][idM] = safeString(hasilData[i][5]);
+      }
+    }
+  }
+
+  setMemoryCache("hasil_summary_map", { _lastRow: currentLastRow, _ver: getHasilCacheVersion(), map: summaryMap }, 60);
+  return summaryMap;
+}
+
+function getSoalByMapelCached(ssOpt, idMapel, forceFresh) {
+  const ss = ssOpt || getSpreadsheetInstance();
+  const sheetSoal = ss.getSheetByName("Soal");
+  if (!sheetSoal || sheetSoal.getLastRow() <= 1) return [];
+
+  const lastRow = sheetSoal.getLastRow();
+  const sIdMapel = safeString(idMapel);
+  const ver = getSoalCacheVersion();
+  const cacheKey = `soal_m_${ver}_${lastRow}_${sIdMapel}`;
+
+  if (!forceFresh) {
+    const cached = getMemoryCache(cacheKey);
+    if (cached) return cached;
+  }
+
+  const lastCol = Math.max(9, sheetSoal.getLastColumn());
+  const soalData = sheetSoal.getRange(1, 1, lastRow, lastCol).getValues();
+  const list = [];
+  let seq = 0;
+
+  for (let i = 1; i < soalData.length; i++) {
+    if (safeString(soalData[i][0]) === sIdMapel) {
+      seq++;
+      const noUrutRaw = safeString(soalData[i][8]);
+      list.push({
+        indexInternal: i,
+        noUrut: noUrutRaw || String(seq),
+        tipe: safeString(soalData[i][2]),
+        pertanyaan: safeString(soalData[i][3]),
+        opsi: safeString(soalData[i][4]),
+        kunci: safeString(soalData[i][5]),
+        bobot: Number(soalData[i][6]) || 1,
+        gambar: safeString(soalData[i][7])
+      });
+    }
+  }
+
+  setMemoryCache(cacheKey, list, 3600);
+  return list;
+}
+
+function getStudentWorkspaceData(nis, tingkat) {
+  try {
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+
+    const initRes = getInitialData();
+    const configSettings = initRes.config;
+
+    const mapelList = getMapelListCached(ss, false);
+    const hasilSummary = getHasilSummaryMap(ss, true);
+
+    const sNis = safeString(nis);
+    const sTingkat = safeString(tingkat);
+    const skorSelesai = hasilSummary[sNis] || {};
+    const hasilVer = getHasilCacheVersion();
+
+    const listMapelTersedia = [];
+    for (let i = 0; i < mapelList.length; i++) {
+      const m = mapelList[i];
+      if (m.tingkat === sTingkat && m.statusAktif === "Aktif") {
+        const alreadySubmitted = (skorSelesai[m.idMapel] !== undefined);
+        if (!alreadySubmitted) {
+          try {
+            CacheService.getScriptCache().remove("submitted_" + hasilVer + "_" + sNis + "_" + m.idMapel);
+            CacheService.getScriptCache().remove("submitted_" + sNis + "_" + m.idMapel);
+          } catch (e) {}
+        }
+        listMapelTersedia.push({
+          idMapel: m.idMapel,
+          namaMapel: m.namaMapel,
+          durasi: m.durasi,
+          jadwal: m.jadwal,
+          jadwalSelesai: m.jadwalSelesai,
+          autoJadwal: m.autoJadwal || "Manual",
+          sudahDikerjakan: alreadySubmitted,
+          skor: alreadySubmitted ? skorSelesai[m.idMapel] : "0"
+        });
+      }
+    }
+    return {
+      success: true,
+      mapel: listMapelTersedia,
+      config: configSettings,
+      syncVersion: getDataSyncVersion(),
+      fingerprint: getSheetFingerprint(ss)
+    };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+function getExamEngineData(nis, idMapel) {
+  try {
+    const sNis = safeString(nis);
+    const sIdMapel = safeString(idMapel);
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+
+    const hasilVer = getHasilCacheVersion();
+    const submittedCacheKey = "submitted_" + hasilVer + "_" + sNis + "_" + sIdMapel;
+    const hasilSummary = getHasilSummaryMap(ss, true);
+    if (hasilSummary[sNis] && hasilSummary[sNis][sIdMapel] !== undefined) {
+      setMemoryCache(submittedCacheKey, { skor: hasilSummary[sNis][sIdMapel] }, 300);
+      return { success: false, message: "Keamanan Sistem: Anda terdeteksi sudah menyelesaikan ujian ini!" };
+    } else {
+      try {
+        CacheService.getScriptCache().remove(submittedCacheKey);
+        CacheService.getScriptCache().remove("submitted_" + sNis + "_" + sIdMapel);
+      } catch (e) {}
+    }
+
+    const mapelList = getMapelListCached(ss, false);
+    let acakConfig = "Tidak";
+    let namaMapel = "";
+    let durasiMenit = 60;
+    let mapelFound = false;
+
+    for (let i = 0; i < mapelList.length; i++) {
+      if (mapelList[i].idMapel === sIdMapel) {
+        mapelFound = true;
+        namaMapel = mapelList[i].namaMapel;
+        durasiMenit = Number(mapelList[i].durasi) || 60;
+        acakConfig = mapelList[i].acakSoal;
+        if (mapelList[i].statusAktif !== "Aktif") {
+          return { success: false, message: "Ujian belum dibuka sesuai jadwal atau sedang dinonaktifkan." };
+        }
+        break;
+      }
+    }
+
+    if (!mapelFound) {
+      return { success: false, message: "Mata pelajaran tidak ditemukan di Database." };
+    }
+
+    const listSoalRealtime = getSoalByMapelCached(ss, sIdMapel, false);
+    if (listSoalRealtime.length === 0) {
+      return { success: false, message: "Butir soal belum diinput oleh Admin atau data tidak tersedia." };
+    }
+
+    let kumpulanSoal = listSoalRealtime.map(item => ({
+      indexInternal: item.indexInternal,
+      noUrut: item.noUrut,
+      tipe: item.tipe,
+      pertanyaan: item.pertanyaan,
+      opsi: item.opsi,
+      gambar: item.gambar
+    }));
+
+    if (acakConfig === "Acak") {
+      for (let i = kumpulanSoal.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const temp = kumpulanSoal[i];
+        kumpulanSoal[i] = kumpulanSoal[j];
+        kumpulanSoal[j] = temp;
+      }
+    } else {
+      kumpulanSoal.sort((a, b) => {
+        const na = Number(a.noUrut);
+        const nb = Number(b.noUrut);
+        if (!isNaN(na) && !isNaN(nb) && na !== nb) return na - nb;
+        return a.indexInternal - b.indexInternal;
+      });
+    }
+
+    try {
+      const sheetSesi = ss.getSheetByName("Sesi_Ujian");
+      sheetSesi.appendRow([sNis, sIdMapel, "Sedang Mengerjakan", new Date()]);
+    } catch (e) {}
+
+    return { success: true, namaMapel: namaMapel, durasiDetik: durasiMenit * 60, soal: kumpulanSoal };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+/**
+ * REVISED SCORING ENGINE (LOCKSERVICE RETRY, ATOMIC WRITE, DYNAMIC HEADERS & INTEGRITY CHECK)
+ */
+function submitExamAnswers(nis, idMapel, jawabanSiswaObj) {
+  const lock = LockService.getScriptLock();
+  let hasLock = false;
+
+  try {
+    // 1. Akuisisi LockService dengan retry + jitter untuk penulisan konkuren tinggi
+    const maxLockAttempts = 4;
+    for (let attempt = 1; attempt <= maxLockAttempts; attempt++) {
+      if (lock.tryLock(8000)) {
+        hasLock = true;
+        break;
+      }
+      if (attempt < maxLockAttempts) {
+        Utilities.sleep(250 + Math.floor(Math.random() * 450));
+      }
+    }
+
+    if (!hasLock) {
+      return {
+        success: false,
+        retryable: true,
+        message: "Server sedang padat memproses kiriman siswa lain. Mencoba ulang otomatis..."
+      };
+    }
+
+    const sNis = safeString(nis);
+    const sIdMapel = safeString(idMapel);
+
+    if (!sNis || !sIdMapel) {
+      return {
+        success: false,
+        retryable: false,
+        message: "Identitas siswa atau mapel tidak valid."
+      };
+    }
+
+    const ss = getSpreadsheetInstance();
+    let sheetHasil = ss.getSheetByName("Hasil");
+    if (!sheetHasil) {
+      getInitialData();
+      sheetHasil = ss.getSheetByName("Hasil");
+    }
+
+    // 2. Verifikasi langsung pada Sheet Hasil (anti duplikasi & deteksi baris tidak lengkap)
+    const lastRow = sheetHasil.getLastRow();
+    const lastCol = Math.max(7, sheetHasil.getLastColumn());
+    let invalidExistingRowNum = -1;
+
+    if (lastRow > 1) {
+      const allHasilRows = sheetHasil.getRange(2, 1, lastRow - 1, lastCol).getValues();
+      for (let i = 0; i < allHasilRows.length; i++) {
+        if (safeString(allHasilRows[i][0]) === sNis && safeString(allHasilRows[i][4]) === sIdMapel) {
+          if (isValidHasilRow(allHasilRows[i], lastCol)) {
+            const recordedScore = allHasilRows[i][5];
+            setMemoryCache("submitted_" + getHasilCacheVersion() + "_" + sNis + "_" + sIdMapel, { skor: recordedScore }, 300);
+            return {
+              success: true,
+              alreadySubmitted: true,
+              retryable: false,
+              message: "Hasil ujian sudah tersimpan sebelumnya.",
+              skor: recordedScore,
+              nis: sNis,
+              idMapel: sIdMapel
+            };
+          } else {
+            invalidExistingRowNum = i + 2;
+          }
+        }
+      }
+    }
+
+    // 3. Ambil Data Siswa
+    let siswaMap = getMemoryCache("siswa_login_map");
+    let namaSiswa = "-", kelasSiswa = "-", tingkatSiswa = "-";
+    if (siswaMap && siswaMap[sNis]) {
+      namaSiswa = siswaMap[sNis].nama || "-";
+      kelasSiswa = siswaMap[sNis].kelas || "-";
+      tingkatSiswa = siswaMap[sNis].tingkat || "-";
+    } else {
+      const sheetSiswa = ss.getSheetByName("Siswa");
+      if (sheetSiswa && sheetSiswa.getLastRow() > 1) {
+        const dataSiswa = sheetSiswa.getDataRange().getValues();
+        for (let i = 1; i < dataSiswa.length; i++) {
+          if (safeString(dataSiswa[i][0]) === sNis) {
+            namaSiswa = safeString(dataSiswa[i][1]) || "-";
+            kelasSiswa = safeString(dataSiswa[i][2]) || "-";
+            tingkatSiswa = safeString(dataSiswa[i][3]) || "-";
+            break;
+          }
+        }
+      }
+    }
+
+    // 4. Ambil kunci soal (fallback baca langsung dari Sheet Soal jika cache kosong)
+    let mapelSoalList = getSoalByMapelCached(ss, sIdMapel, false);
+    if (!mapelSoalList || mapelSoalList.length === 0) {
+      mapelSoalList = getSoalByMapelCached(ss, sIdMapel, true);
+    }
+    if (!mapelSoalList || mapelSoalList.length === 0) {
+      return {
+        success: false,
+        retryable: false,
+        message: "Data soal untuk mapel " + sIdMapel + " tidak ditemukan di database."
+      };
+    }
+
+    // 5. Parsing & Validasi Jawaban Client
+    let parsedJawaban = {};
+    if (typeof jawabanSiswaObj === 'string') {
+      try {
+        const tmp = JSON.parse(jawabanSiswaObj);
+        parsedJawaban = (tmp && typeof tmp === 'object') ? tmp : {};
+      } catch (e) {
+        parsedJawaban = {};
+      }
+    } else if (typeof jawabanSiswaObj === 'object' && jawabanSiswaObj !== null) {
+      parsedJawaban = jawabanSiswaObj;
+    }
+
+    let totalBobotSemua = 0;
+    let totalBobotBenar = 0;
+    const jawabanSeparatedList = [];
+
+    mapelSoalList.forEach((soalItem) => {
+      const idSoal = soalItem.indexInternal;
+      const ansVal = parsedJawaban[idSoal] !== undefined
+        ? parsedJawaban[idSoal]
+        : (parsedJawaban[String(idSoal)] !== undefined ? parsedJawaban[String(idSoal)] : "");
+      const ansRaw = safeString(ansVal);
+      const tipe = normalizeTipeSoal(soalItem.tipe);
+      const bobotSoal = Number(soalItem.bobot) || 1;
+      totalBobotSemua += bobotSoal;
+
+      let isBenar = false;
+      if (ansRaw !== "") {
+        if (tipe === "Menjodohkan" || tipe === "PG Kompleks Benar/Salah") {
+          try {
+            const kObj = JSON.parse(safeString(soalItem.kunci));
+            const jObj = JSON.parse(ansRaw);
+            const kKeys = Object.keys(kObj);
+            isBenar = kKeys.length > 0;
+            if (isBenar) {
+              for (let key in kObj) {
+                if (safeString(kObj[key]).toLowerCase() !== safeString(jObj[key]).toLowerCase()) {
+                  isBenar = false;
+                  break;
+                }
+              }
+              if (isBenar) {
+                for (let key in jObj) {
+                  if (safeString(kObj[key]).toLowerCase() !== safeString(jObj[key]).toLowerCase()) {
+                    isBenar = false;
+                    break;
+                  }
+                }
+              }
+            }
+          } catch (e) { isBenar = false; }
+        } else if (tipe === "PG Kompleks") {
+          const kArr = safeString(soalItem.kunci).toLowerCase().split(',').map(s => s.trim()).filter(Boolean).sort().join(',');
+          const jArr = ansRaw.toLowerCase().split(',').map(s => s.trim()).filter(Boolean).sort().join(',');
+          isBenar = (kArr === jArr && kArr !== "");
+        } else {
+          const kunciResmi = safeString(soalItem.kunci).toLowerCase();
+          isBenar = (kunciResmi !== "" && ansRaw.toLowerCase() === kunciResmi);
+        }
+      }
+      if (isBenar) { totalBobotBenar += bobotSoal; }
+      jawabanSeparatedList.push(sanitizeAnswerCell(ansRaw));
+    });
+
+    const skorAkhir = totalBobotSemua > 0 ? Math.round((totalBobotBenar / totalBobotSemua) * 100) : 0;
+    const waktuSelesaiFormatted = formatDateTimeLocal(new Date());
+
+    // 6. Penulisan Header Dinamis & Simpan Baris secara Atomik + Retry + Flush
+    const baseHeaders = ["NIS", "Nama", "Kelas", "Tingkat", "ID_Mapel", "Skor", "Waktu_Selesai"];
+    const rowToSave = [sNis, namaSiswa, kelasSiswa, tingkatSiswa, sIdMapel, skorAkhir, waktuSelesaiFormatted, ...jawabanSeparatedList];
+    const requiredCols = rowToSave.length;
+
+    let writeSuccess = false;
+    let lastWriteError = null;
+    for (let wAttempt = 1; wAttempt <= 3; wAttempt++) {
+      try {
+        if (sheetHasil.getLastRow() === 0) {
+          const fullHeaders = [...baseHeaders];
+          for (let i = 1; i <= jawabanSeparatedList.length; i++) fullHeaders.push("Soal " + i);
+          sheetHasil.getRange(1, 1, 1, fullHeaders.length).setValues([fullHeaders]);
+          sheetHasil.getRange(1, 1, 1, fullHeaders.length)
+            .setFontWeight("bold").setBackground("#0056b3").setFontColor("#ffffff")
+            .setHorizontalAlignment("center").setFontFamily("Arial");
+          sheetHasil.setFrozenRows(1);
+        } else {
+          const curHeaderCols = sheetHasil.getLastColumn();
+          if (curHeaderCols < requiredCols) {
+            const missingCount = requiredCols - curHeaderCols;
+            const addedHeaders = [];
+            for (let c = curHeaderCols + 1; c <= requiredCols; c++) {
+              addedHeaders.push("Soal " + (c - 7));
+            }
+            sheetHasil.getRange(1, curHeaderCols + 1, 1, missingCount).setValues([addedHeaders]);
+            sheetHasil.getRange(1, curHeaderCols + 1, 1, missingCount)
+              .setFontWeight("bold").setBackground("#0056b3").setFontColor("#ffffff")
+              .setHorizontalAlignment("center").setFontFamily("Arial");
+          }
+        }
+
+        const targetRow = (invalidExistingRowNum > 1) ? invalidExistingRowNum : (sheetHasil.getLastRow() + 1);
+        sheetHasil.getRange(targetRow, 1).setNumberFormat("@");
+        sheetHasil.getRange(targetRow, 1, 1, requiredCols).setValues([rowToSave]);
+
+        if (invalidExistingRowNum > 1 && lastCol > requiredCols) {
+          sheetHasil.getRange(targetRow, requiredCols + 1, 1, lastCol - requiredCols).clearContent();
+        }
+
+        SpreadsheetApp.flush();
+        writeSuccess = true;
+        break;
+      } catch (writeErr) {
+        lastWriteError = writeErr;
+        if (wAttempt < 3) Utilities.sleep(300 * wAttempt);
+      }
+    }
+
+    if (!writeSuccess) {
+      return {
+        success: false,
+        retryable: true,
+        message: "Gagal menulis jawaban ke Spreadsheet setelah percobaan ulang: " + (lastWriteError ? lastWriteError.toString() : "Unknown Error")
+      };
+    }
+
+    try {
+      const sheetSesi = ss.getSheetByName("Sesi_Ujian");
+      if (sheetSesi) sheetSesi.appendRow([sNis, sIdMapel, "Selesai", new Date()]);
+    } catch (e) {}
+
+    bumpHasilCacheVersion();
+    setMemoryCache("submitted_" + getHasilCacheVersion() + "_" + sNis + "_" + sIdMapel, { skor: skorAkhir }, 300);
+    clearMemoryCache("hasil_lengkap");
+    clearMemoryCache("hasil_summary_map");
+    clearMemoryCache("dashboard_analytics");
+
+    return {
+      success: true,
+      alreadySubmitted: false,
+      retryable: false,
+      message: "Jawaban sukses diunggah & tersimpan. Nilai terkalkulasi otomatis.",
+      skor: skorAkhir,
+      totalSoal: jawabanSeparatedList.length,
+      waktuSelesai: waktuSelesaiFormatted,
+      nis: sNis,
+      idMapel: sIdMapel
+    };
+  } catch (e) {
+    return {
+      success: false,
+      retryable: true,
+      message: "Gagal menyimpan hasil: " + e.toString()
+    };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (e) {}
+    }
+  }
+}
+
+function getDaftarSusulanData(filterMapel, filterTingkat, filterKelas) {
+  try {
+    const ss = getSpreadsheetInstance();
+    ensureCacheSyncedWithSheet(ss);
+
+    const fMapel = safeString(filterMapel);
+    const fTingkat = safeString(filterTingkat);
+    const fKelas = safeString(filterKelas).toLowerCase();
+
+    const sheetSiswa = ss.getSheetByName("Siswa");
+    const siswaData = sheetSiswa && sheetSiswa.getLastRow() > 0 ? sheetSiswa.getDataRange().getValues() : [[]];
+    const mapelList = getMapelListCached(ss, true) || [];
+    const tingkatRes = getTingkatList(ss);
+    const tingkatList = tingkatRes.success ? tingkatRes.data : [];
+    const hasilSummary = getHasilSummaryMap(ss, true);
+
+    const listSiswa = [];
+    const kelasSet = new Set();
+    for (let i = 1; i < siswaData.length; i++) {
+      const nis = safeString(siswaData[i][0]);
+      if (!nis) continue;
+      const kelas = safeString(siswaData[i][2]);
+      const tingkat = safeString(siswaData[i][3]);
+      if (kelas) kelasSet.add(kelas);
+      listSiswa.push({
+        nis: nis,
+        nama: safeString(siswaData[i][1]),
+        kelas: kelas,
+        tingkat: tingkat
+      });
+    }
+
+    const susulanList = [];
+    for (let mIdx = 0; mIdx < mapelList.length; mIdx++) {
+      const m = mapelList[mIdx];
+      if (fMapel && m.idMapel !== fMapel) continue;
+      if (fTingkat && m.tingkat !== fTingkat) continue;
+
+      for (let sIdx = 0; sIdx < listSiswa.length; sIdx++) {
+        const s = listSiswa[sIdx];
+        if (s.tingkat !== m.tingkat) continue;
+        if (fTingkat && s.tingkat !== fTingkat) continue;
+        if (fKelas && s.kelas.toLowerCase() !== fKelas) continue;
+
+        const sudahSelesai = !!(hasilSummary[s.nis] && hasilSummary[s.nis][m.idMapel] !== undefined);
+        if (!sudahSelesai) {
+          susulanList.push({
+            nis: s.nis,
+            nama: s.nama,
+            tingkat: s.tingkat,
+            kelas: s.kelas,
+            idMapel: m.idMapel,
+            namaMapel: m.namaMapel,
+            statusMapel: m.statusAktif
+          });
+        }
+      }
+    }
+
+    susulanList.sort((a, b) => {
+      const tCmp = String(a.tingkat).localeCompare(String(b.tingkat), undefined, { numeric: true });
+      if (tCmp !== 0) return tCmp;
+      const kCmp = String(a.kelas).localeCompare(String(b.kelas));
+      if (kCmp !== 0) return kCmp;
+      const nCmp = String(a.nama).localeCompare(String(b.nama));
+      if (nCmp !== 0) return nCmp;
+      return String(a.namaMapel).localeCompare(String(b.namaMapel));
+    });
+
+    return {
+      success: true,
+      data: susulanList,
+      mapel: mapelList,
+      tingkat: tingkatList,
+      kelasList: Array.from(kelasSet).sort()
+    };
+  } catch (e) {
+    return { success: false, message: "Gagal memuat Daftar Susulan: " + e.toString(), data: [] };
+  }
+}
+
+function mulaiSesiUjian(nis, idMapel) {
+  return { success: true };
+}
+
+function catatPelanggaran(nis) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(8000);
+    const ss = getSpreadsheetInstance();
+    const sheetSiswa = ss.getSheetByName("Siswa");
+    const dataSiswa = sheetSiswa.getDataRange().getValues();
+    const sNis = safeString(nis);
+    let newCount = 0;
+    let isBlokir = false;
+
+    for (let i = 1; i < dataSiswa.length; i++) {
+      if (safeString(dataSiswa[i][0]) === sNis) {
+        let count = Number(dataSiswa[i][6]) || 0;
+        count += 1;
+        newCount = count;
+        let statusData = "";
+        if (count >= 3) {
+          statusData = "Blokir";
+          isBlokir = true;
+        }
+        sheetSiswa.getRange(i + 1, 6).setValue(statusData);
+        sheetSiswa.getRange(i + 1, 7).setValue(count);
+        break;
+      }
+    }
+    SpreadsheetApp.flush();
+    clearMemoryCache("admin_workspace");
+    clearMemoryCache("siswa_login_map");
+    clearMemoryCache("siswa_login_meta");
+    return { success: true, count: newCount, isBlokir: isBlokir };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function resetSesiAtauBukaBlokir(nis) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    const ss = getSpreadsheetInstance();
+    const sNis = safeString(nis);
+    if (!sNis) {
+      return { success: false, message: "NIS siswa tidak valid." };
+    }
+
+    const sheetSiswa = ss.getSheetByName("Siswa");
+    const dataSiswa = sheetSiswa.getDataRange().getValues();
+    let found = false;
+
+    for (let i = 1; i < dataSiswa.length; i++) {
+      if (safeString(dataSiswa[i][0]) === sNis) {
+        sheetSiswa.getRange(i + 1, 6, 1, 2).setValues([["", 0]]);
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) {
+      return { success: false, message: "Data siswa dengan NIS " + sNis + " tidak ditemukan." };
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache("admin_workspace");
+    clearMemoryCache("siswa_login_map");
+    clearMemoryCache("siswa_login_meta");
+    return {
+      success: true,
+      message: "Blokir siswa berhasil dibuka dan pelanggaran direset menjadi 0. Jawaban & hasil ujian siswa tetap tersimpan aman."
+    };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function resetSemuaBlokirSiswa() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const ss = getSpreadsheetInstance();
+    const sheetSiswa = ss.getSheetByName("Siswa");
+    const lastRow = sheetSiswa.getLastRow();
+
+    if (lastRow <= 1) {
+      return { success: true, count: 0, message: "Belum ada data siswa." };
+    }
+
+    const numRows = lastRow - 1;
+    const statusRange = sheetSiswa.getRange(2, 6, numRows, 2);
+    const statusValues = statusRange.getValues();
+    let resetCount = 0;
+
+    for (let i = 0; i < statusValues.length; i++) {
+      const statusBlokir = safeString(statusValues[i][0]);
+      const pelanggaran = Number(statusValues[i][1]) || 0;
+      if (statusBlokir === "Blokir" || pelanggaran > 0) {
+        if (statusBlokir === "Blokir") resetCount++;
+        statusValues[i][0] = "";
+        statusValues[i][1] = 0;
+      }
+    }
+
+    statusRange.setValues(statusValues);
+    SpreadsheetApp.flush();
+    clearMemoryCache("admin_workspace");
+    clearMemoryCache("siswa_login_map");
+    clearMemoryCache("siswa_login_meta");
+
+    return {
+      success: true,
+      count: resetCount,
+      message: resetCount > 0
+        ? `Berhasil membuka blokir ${resetCount} siswa sekaligus tanpa menghapus jawaban mereka.`
+        : "Tidak ada siswa terblokir saat ini (poin pelanggaran dipastikan 0)."
+    };
+  } catch (e) {
+    return { success: false, message: "Gagal mereset blokir massal: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function getHasilUjianLengkap() {
+  try {
+    const ss = getSpreadsheetInstance();
+    const sheetHasil = ss.getSheetByName("Hasil");
+    if (!sheetHasil || sheetHasil.getLastRow() <= 1) {
+      return { success: true, data: [], headers: ["NIS", "Nama", "Kelas", "Tingkat", "ID_Mapel", "Skor", "Waktu_Selesai"] };
+    }
+
+    const dataHasil = sheetHasil.getDataRange().getValues();
+    const headers = dataHasil[0].map(h => safeString(h));
+    const totalCols = headers.length;
+
+    const result = [];
+    for (let i = 1; i < dataHasil.length; i++) {
+      const row = dataHasil[i];
+      if (!isValidHasilRow(row, totalCols)) continue;
+
+      const answersPerSoal = [];
+      for (let j = 7; j < row.length; j++) {
+        answersPerSoal.push(safeString(row[j]));
+      }
+
+      result.push({
+        nis: safeString(row[0]),
+        nama: safeString(row[1]) || "-",
+        kelas: safeString(row[2]) || "-",
+        tingkat: safeString(row[3]) || "-",
+        idMapel: safeString(row[4]),
+        skor: safeString(row[5]),
+        waktu: formatDateTimeLocal(row[6]),
+        jawabanList: answersPerSoal
+      });
+    }
+
+    return { success: true, data: result, headers: headers };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+function duplicateMapel(oldId, newId, newNama) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(15000);
+    const ss = getSpreadsheetInstance();
+
+    const mapelSheet = ss.getSheetByName("Mapel");
+    const dataMapel = mapelSheet.getDataRange().getValues();
+
+    let mapelToCopy = null;
+    for (let i = 1; i < dataMapel.length; i++) {
+      if (safeString(dataMapel[i][0]) === safeString(newId)) {
+        return { success: false, message: "ID Mapel Baru sudah terdaftar/digunakan. Silakan gunakan ID yang berbeda." };
+      }
+      if (safeString(dataMapel[i][0]) === safeString(oldId)) {
+        mapelToCopy = [...dataMapel[i]];
+      }
+    }
+
+    if (!mapelToCopy) {
+      return { success: false, message: "Data Mapel asal tidak ditemukan di Database." };
+    }
+
+    mapelToCopy[0] = safeString(newId);
+    mapelToCopy[1] = sanitizeSheetText(newNama);
+    mapelSheet.appendRow(mapelToCopy);
+
+    const soalSheet = ss.getSheetByName("Soal");
+    const dataSoal = soalSheet.getDataRange().getValues();
+    const rowsToAppend = [];
+
+    for (let i = 1; i < dataSoal.length; i++) {
+      if (safeString(dataSoal[i][0]) === safeString(oldId)) {
+        let newSoalRow = [...dataSoal[i]];
+        newSoalRow[0] = safeString(newId);
+        rowsToAppend.push(newSoalRow);
+      }
+    }
+
+    if (rowsToAppend.length > 0) {
+      soalSheet.getRange(soalSheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
+    }
+
+    SpreadsheetApp.flush();
+    clearMemoryCache();
+
+    return {
+      success: true,
+      message: `Berhasil! Data Mapel dan total ${rowsToAppend.length} butir soal telah berhasil diduplikat.`
+    };
+  } catch (e) {
+    return { success: false, message: e.message || e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}
+
+function forceClearSiswa(nisParam, idMapelParam) {
+  try {
+    const nis = safeString(nisParam) || "14316";
+    const idMapel = safeString(idMapelParam) || "Try Out TKA 1";
+
+    const cache = CacheService.getScriptCache();
+    cache.remove("submitted_" + getHasilCacheVersion() + "_" + nis + "_" + idMapel);
+    cache.remove("submitted_" + nis + "_" + idMapel);
+    clearMemoryCache();
+
+    Logger.log("Cache untuk " + nis + " berhasil dihapus paksa!");
+    return { success: true, message: "Cache siswa " + nis + " berhasil dibersihkan." };
+  } catch (e) {
+    return { success: false, message: e.toString() };
+  }
+}
+
+function jalankanSetupAwal() {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+
+    const appFolder = getOrCreateAppFolder();
+    const assetFolder = getOrCreateAssetsFolder(appFolder);
+    const ss = getOrCreateDatabaseSpreadsheet(appFolder);
+
+    ensureDatabaseHeadersAndDefaults(ss, appFolder.getId(), assetFolder.getId());
+    clearMemoryCache();
+
+    const triggerRes = pasangTriggerJadwalOtomatis();
+    const syncTriggerRes = pasangTriggerSinkronisasiRealtime();
+    const initRes = getInitialData();
+
+    Logger.log("Folder Aplikasi ID : " + appFolder.getId());
+    Logger.log("Folder Aset ID     : " + assetFolder.getId());
+    Logger.log("Spreadsheet ID     : " + ss.getId());
+    Logger.log("Status Trigger     : " + triggerRes.message);
+    Logger.log("Status Sync        : " + syncTriggerRes.message);
+
+    return {
+      success: initRes.success,
+      message: "Setup Awal Berhasil! Folder Aplikasi, Folder Aset, Spreadsheet, Header, Trigger Jadwal, dan Sinkronisasi Real-Time siap digunakan.",
+      config: initRes.config
+    };
+  } catch (e) {
+    Logger.log("Terjadi kendala pada setup awal: " + e.toString());
+    return { success: false, message: "Setup Awal Gagal: " + e.toString() };
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
+}

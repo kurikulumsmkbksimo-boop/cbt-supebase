@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'Plus Jakarta Sans', 'Urbanist', sans-serif;
+    background-color: #f8fafc;
+    color: #1e293b;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: 'Urbanist', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.fade-in {
+  animation: fadeIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cbtToastSlideIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(24px, -8px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cbtModalPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cbtIconFloat {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+.cbt-toast-popup {
+  padding: 0.85rem 1rem !important;
+  border-radius: 1rem !important;
+  background: rgba(255, 255, 255, 0.96) !important;
+  backdrop-filter: blur(12px) !important;
+  -webkit-backdrop-filter: blur(12px) !important;
+  box-shadow: 0 18px 38px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(226, 232, 240, 0.9) !important;
+  animation: cbtToastSlideIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+  overflow: hidden !important;
+  min-width: 290px !important;
+  max-width: 390px !important;
+}
+
+.cbt-toast-html {
+  margin: 0 !important;
+  padding: 0 !important;
+  text-align: left !important;
+}
+
+.cbt-toast-progress {
+  height: 3px !important;
+  background: linear-gradient(90deg, #2563eb, #10b981) !important;
+}
+
+.cbt-modal-popup {
+  padding: 0 0 1.5rem 0 !important;
+  border-radius: 1.5rem !important;
+  overflow: hidden !important;
+  box-shadow: 0 28px 60px -15px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(226, 232, 240, 0.9) !important;
+  animation: cbtModalPopIn 0.26s cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+}
+
+.cbt-modal-html {
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.cbt-icon-float {
+  animation: cbtIconFloat 2.6s ease-in-out infinite;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.cbt-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.cbt-scroll::-webkit-scrollbar-track {
+  background: #f1f5f9;
+  border-radius: 999px;
+}
+
+.cbt-scroll::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+.cbt-scroll::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.unselectable {
+  user-select: none;
+  -webkit-user-select: none;
+  -moz-user-select: none;
+  -ms-user-select: none;
+}
+
+@media print {
+  .cbt-exam-protected {
+    display: none !important;
+    opacity: 0 !important;
+    visibility: hidden !important;
+  }
+}

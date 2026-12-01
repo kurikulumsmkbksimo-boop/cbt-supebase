@@ -1,0 +1,8 @@
+{
+  "name": "CBT Pro 2026",
+  "description": "Aplikasi Ujian Online Siswa Profesional (CBT Pro 2026) terintegrasi Supabase PostgreSQL, Supabase Auth, dan Google Sites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
